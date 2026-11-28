@@ -7,6 +7,7 @@ the house network and to theleases.org only (src/bookshelf.js):
   every hour      POST <site>/books/report  { v: 1, books?, authors?, queue?, wanted?, calendar?, history? }
                   read only, from GET /api/v1/book, /author, /queue, /wanted/missing, /calendar and /history. A part Bookshelf
                   did not answer is left out (the site keeps what it had for it); a failed book read sends nothing at all.
+                  The whole book list waits BOOK_LIST_TIMEOUT (1.0.53); the report is slimmed to REPORT_BUDGET first (fit_report).
   every 5 minutes GET  <site>/books/actions, do each add, POST <site>/books/done with the results
 The only write is an add, and only for the owner (the site hands one out only for a book the owner's own search found):
   add {foreign_id, term}  Bookshelf's lookup finds the book again by its id (the same foreignBookId, or nothing is added), then
@@ -43,7 +44,9 @@ Entry point: run(cfg, now, http=None) -> the new state dict (collector.py saves 
 import json
 import os
 import re
+import socket
 import stat
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -52,6 +55,13 @@ from datetime import datetime, timezone
 REPORT_EVERY_S = 60 * 60
 ACTIONS_EVERY_S = 5 * 60 - 10
 TIMEOUT = 30
+# 1.0.53 (bug b-93f966b6, 11/28/26): Bookshelf's whole book list took 30.5 s for 4,160 books (5.8 MB), past TIMEOUT, so no report
+# went out. The book list alone waits BOOK_LIST_TIMEOUT. Readarr v1's /api/v1/book has no paging this job can count on, so it is
+# still read whole, once an hour.
+BOOK_LIST_TIMEOUT = 120
+# The site refuses a report over 4 MB (src/bookshelf.js LIMITS.body). The report is slimmed to REPORT_BUDGET before it is sent:
+# genres first, then covers on books with no file, then every cover, and only then the oldest-added books (fit_report).
+REPORT_BUDGET = 3500 * 1024
 LOOKUP_TIMEOUT = 10      # seconds: Home Assistant's test of Bookshelf's search came back empty after 30 s (11/17/26)
 LOOKUP_MAX = 20
 MAX_BOOKS = 10000
@@ -678,15 +688,79 @@ def _pass(cfg, now, http, state):
     return lines
 
 
-def report_pass(bs, now, post, cfg=None):
+_clock = time.monotonic   # the tests replace it
+
+
+def timed_out(e):
+    """Whether a failed call was the wait running out (a socket timeout, alone or inside urllib's URLError). Pure."""
+    if isinstance(e, (socket.timeout, TimeoutError)):
+        return True
+    return isinstance(e, urllib.error.URLError) and isinstance(getattr(e, 'reason', None), (socket.timeout, TimeoutError))
+
+
+def read_book_list(bs):
+    """Bookshelf's whole book list with its own long wait: (books or None, the Log's reason when None). Never raises."""
+    t0 = _clock()
     try:
-        raw_books = bs.get('/api/v1/book')
-    except (OSError, ValueError):
-        raw_books = None
+        status, data = bs.call('GET', '/api/v1/book', timeout=BOOK_LIST_TIMEOUT)
+    except (OSError, ValueError) as e:
+        took = _clock() - t0
+        if timed_out(e):
+            return None, 'timed out after %.1f s (the wait is %d s)' % (took, BOOK_LIST_TIMEOUT)
+        return None, 'the call failed after %.1f s (%s)' % (took, type(e).__name__)
+    took = _clock() - t0
+    books = _json(status, data)
+    if isinstance(books, list):
+        return books, None
+    if not 200 <= status < 300:
+        return None, 'answered %d after %.1f s' % (status, took)
+    return None, 'answered something that is not a book list after %.1f s' % took
+
+
+def _size(body):
+    return len(json.dumps(body, separators=(',', ':')).encode('utf-8'))
+
+
+def fit_report(body, budget=REPORT_BUDGET):
+    """The report slimmed to fit the budget, in place, and what was left out as short phrases (empty when it already fit).
+    Order: every book's genres; covers on books with no file; every cover; then the oldest-added books (the newest stay). Each
+    part the site gets replaces its copy whole, so leaving fields out comes before leaving books out. Pure."""
+    said = []
+    if _size(body) <= budget:
+        return said
+    books = body.get('books') or []
+    steps = (('genres', lambda b: True, 'genres'), ('cover', lambda b: not b.get('has_file'), 'covers of books with no file'), ('cover', lambda b: True, 'every cover'))
+    for field, which, words in steps:
+        n = 0
+        for b in books:
+            if field in b and which(b):
+                del b[field]
+                n += 1
+        if n:
+            said.append(words)
+        if _size(body) <= budget:
+            return said
+    keep = sorted(books, key=lambda b: (b.get('added') or '', b['book_id']), reverse=True)
+    total = len(keep)
+    lo, hi = 0, total   # the most books that fit, newest added first
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        body['books'] = keep[:mid]
+        if _size(body) <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    body['books'] = keep[:lo]
+    said.append('%d oldest-added books' % (total - lo))
+    return said
+
+
+def report_pass(bs, now, post, cfg=None):
+    raw_books, why = read_book_list(bs)
     if not isinstance(raw_books, list):
         if cfg is not None:
             cfg['failed'] = True
-        return ['books: Bookshelf did not answer the book list; nothing sent']
+        return ['books: Bookshelf did not answer the book list: %s; nothing sent' % why]
     body, missed = {'v': 1}, []
     if cfg is not None and kobo_dir(cfg):
         body['kobo'] = {'share': kobo_share(cfg)}   # 1.0.48: whether the books share is there for Send to Kobo; never its name
@@ -718,10 +792,12 @@ def report_pass(bs, now, post, cfg=None):
             missed.append(name)
         else:
             body[name] = rows
+    slim = fit_report(body)
     status, data = post('/books/report', body)
     if not 200 <= status < 300 and cfg is not None:
         cfg['failed'] = True
     if cfg is not None:
         cfg['outcome'] = '%d books, %d authors' % (len(body['books']), len(body.get('authors') or []))
-    return ['books: report sent, %d books, %d authors%s, site answered %d' % (
-        len(body['books']), len(body.get('authors') or []), (', not read: ' + ', '.join(missed)) if missed else '', status)]
+    return ['books: report sent, %d books, %d authors%s%s, site answered %d' % (
+        len(body['books']), len(body.get('authors') or []), (', not read: ' + ', '.join(missed)) if missed else '',
+        ('; to fit the site\'s 4 MB, left out: ' + ', '.join(slim)) if slim else '', status)]
