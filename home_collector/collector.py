@@ -29,13 +29,15 @@ KINDS = ('door', 'sensor', 'presence', 'battery', 'device_online', 'media', 'nas
          # 1.0.46 (R-0320 6.2): Frigate's own load, a number: a detector's inference speed (ms) or a Frigate process's CPU (%)
          'frigate',
          # 1.0.49 (R-0010 3.1): the Rachio sprinkler controller's zones, standby, rain delay and rain sensor, on or off, with a role
-         'irrigation')
+         'irrigation',
+         # 1.0.57 (R-0631 3.2): a trash cart at the street, found by its Home Assistant label, curb, not_out or unknown, with a role
+         'bins')
 NUMERIC = ('sensor', 'battery', 'router_client', 'printer', 'water_heater', 'frigate')
 FRIGATE_UNITS = ('ms', '%')   # 1.0.46: a frigate reading in any other unit is not sent (the site refuses the whole push for one)   # printer: a toner or drum level, percent
 MAX_ITEMS = 200
 
 
-VERSION = '1.0.56'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
+VERSION = '1.0.57'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
 
 
 def log(msg):
@@ -224,6 +226,8 @@ def to_state(kind, state, attrs):
         return appliance_state(s), None
     if kind == 'irrigation':   # 1.0.49: a zone watering, standby, rain delay on, the rain sensor seeing rain
         return {'on': 'on', 'off': 'off'}.get(s, 'unknown'), None
+    if kind == 'bins':   # 1.0.57: a cart at the curb or not (a binary sensor's on or off, or a sensor's own words)
+        return bin_state(s), None
     if kind == 'climate':   # 1.0.36: what the zone is doing (hvac_action), not its mode; its current temperature as value
         act = str(attrs.get('hvac_action') or '').lower() if isinstance(attrs, dict) else ''
         st = {'heating': 'heating', 'preheating': 'heating', 'defrosting': 'heating', 'cooling': 'cooling', 'idle': 'idle',
@@ -668,7 +672,126 @@ def irrigation_line(roles):
     return 'irrigation: %d entities (%s)' % (len(roles), ', '.join('%s %d' % (r, n[r]) for r in IRRIGATION_ROLES if r in n) or 'none')
 
 
-def items_from_states(states, allow, areas=None, siblings=None, now=None, plants=None, irrigation=None):
+# ---- Trash carts at the curb (1.0.57, roadmap R-0631 step 3.2). No sensor is named in the options or in code: put the
+# Home Assistant label `trash_cart` on the sensor that says whether the trash cart is at the street, and `recycling_cart` on the
+# recycling cart's (the entity, or its device: then its first binary_sensor, else its first sensor). Hourly (AREA_EVERY_S), or when
+# the add-on starts, one template call asks for those two labels' entities and devices; only those two label ids are asked about.
+# Each cart goes as kind bins with role trash or recycling and a state: curb (a binary sensor on, or a sensor reading curb, out,
+# at_curb, present or detected), not_out (off, or not_out, in, clear, not_detected, absent) or unknown (anything else). A state
+# and a time only: never a picture, a camera's address or any other attribute. An entity listed in the entities option keeps its
+# listed kind (the options win). One entity per label; a second one is left out and the Log says so.
+# A third label, `trash_check`, goes on the helper holding the last check's time (an input_datetime, or a timestamp sensor): its
+# time rides each cart item as `reported`, so the site can tell a cart checked at 8 PM from one last checked at 1 PM, and reads
+# a cart with no check for 13 hours as unknown. The helper itself is not sent.
+BIN_LABELS = {'trash_cart': 'trash', 'recycling_cart': 'recycling', 'trash_check': 'check'}
+BIN_ROLES = ('trash', 'recycling')
+BINS_TEMPLATE = ("{%- set ns = namespace(o=[]) -%}"
+                 "{%- for l in labels() | select('in', ['trash_cart', 'recycling_cart', 'trash_check']) -%}"
+                 "{%- set e = namespace(dev=[]) -%}"
+                 "{%- for d in label_devices(l) -%}{%- set e.dev = e.dev + [device_entities(d) | list] -%}{%- endfor -%}"
+                 "{%- set ns.o = ns.o + [[l, label_entities(l) | list, e.dev]] -%}"
+                 "{%- endfor -%}"
+                 "{{ ns.o | tojson }}")
+BIN_CURB = ('on', 'true', 'curb', 'at_curb', 'at the curb', 'out', 'present', 'detected')
+BIN_NOT_OUT = ('off', 'false', 'not_out', 'not out', 'in', 'clear', 'not_detected', 'absent')
+
+
+def bin_state(s):
+    """A cart sensor's state as curb, not_out or unknown. Pure."""
+    s = str(s or '').strip().lower()
+    return 'curb' if s in BIN_CURB else 'not_out' if s in BIN_NOT_OUT else 'unknown'
+
+
+def parse_bins(got):
+    """The template's answer, checked: [[label id, [entity ids], [[a device's entity ids], ...]], ...] ->
+    {role: {'direct': [ids], 'devices': [[ids], ...]}}, or None when the answer is not that shape. Pure."""
+    if not isinstance(got, list):
+        return None
+    out = {}
+    for row in got:
+        if not (isinstance(row, list) and len(row) == 3 and isinstance(row[0], str)):
+            return None
+        role = BIN_LABELS.get(row[0])
+        if not role:
+            continue
+        ids = lambda xs: [x for x in xs if isinstance(x, str) and EID_RE.match(x)] if isinstance(xs, list) else []
+        out[role] = {'direct': ids(row[1]), 'devices': [ids(d) for d in row[2] if isinstance(d, list)] if isinstance(row[2], list) else []}
+    return out
+
+
+def get_bins(tok):
+    """{role: {'direct', 'devices'}} through Core's template API (one call), or None when it fails: then no cart items go."""
+    body = json.dumps({'template': BINS_TEMPLATE}).encode('utf-8')
+    req = urllib.request.Request(CORE + '/template', data=body, method='POST', headers={'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return parse_bins(json.loads(r.read().decode('utf-8')))
+    except Exception:
+        return None
+
+
+BIN_DOMAINS = ('binary_sensor', 'sensor', 'input_boolean', 'input_select')
+
+
+def check_time(states, labeled):
+    """The last cart check's time as UTC ISO, from the trash_check label's entity (its first input_datetime or sensor), or None.
+    An input_datetime gives its timestamp attribute (Unix seconds); a timestamp sensor its state, an ISO time with its offset. Pure."""
+    got = (labeled or {}).get('check')
+    if not got:
+        return None
+    ids = list(got.get('direct', [])) + [e for dev in got.get('devices', []) for e in dev]
+    by = {x['entity_id']: x for x in states if isinstance(x, dict) and isinstance(x.get('entity_id'), str)} if isinstance(states, list) else {}
+    for e in ids:
+        if e.split('.')[0] not in ('input_datetime', 'sensor') or e not in by:
+            continue
+        st = by[e]
+        attrs = st.get('attributes') if isinstance(st.get('attributes'), dict) else {}
+        ts = number(attrs.get('timestamp')) if e.startswith('input_datetime.') else None
+        if ts is not None and attrs.get('has_date') is not False and 1e9 < ts < 1e10:
+            return datetime.fromtimestamp(ts, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        v = str(st.get('state') or '')
+        if re.match(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?([+-]\d{2}:\d{2}|Z)$', v):
+            try:
+                return datetime.fromisoformat(v.replace('Z', '+00:00')).astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+            except ValueError:
+                pass
+    return None
+
+
+def with_bins(states, watch, listed, labeled):
+    """The watch list plus each labeled cart sensor as kind bins, {entity id: role}, and the entity ids left out (a second one on a
+    label, or one the entities option lists under another kind). labeled: get_bins()'s answer (None or {}: nothing). Pure."""
+    out, roles, left = dict(watch), {}, []
+    if not labeled:
+        return out, roles, left
+    have = {x['entity_id'] for x in states if isinstance(x, dict) and isinstance(x.get('entity_id'), str)} if isinstance(states, list) else set()
+    for role in BIN_ROLES:
+        got = labeled.get(role)
+        if not got:
+            continue
+        picked = [e for e in got.get('direct', []) if e in have and e.split('.')[0] in BIN_DOMAINS]
+        for dev in got.get('devices', []):
+            here = sorted((e for e in dev if e in have), key=lambda e: (len(e), e))
+            picked += [e for e in here if e.startswith('binary_sensor.')][:1] or [e for e in here if e.startswith('sensor.')][:1]
+        for e in dict.fromkeys(picked):
+            if e in listed or e in roles or role in roles.values():
+                left.append(e)
+                continue
+            roles[e] = role
+            out[e] = 'bins'
+    return out, roles, sorted(set(left))
+
+
+def bins_line(roles, left):
+    """The one Log line for what the cart labels found (said when it changes). Pure."""
+    found = ', '.join('%s %s' % (r, e) for e, r in sorted(roles.items(), key=lambda x: BIN_ROLES.index(x[1])))
+    line = 'carts: %s' % (found or 'none labeled')
+    if left:
+        line += '; left out (a second sensor on a label, or listed in entities under another kind): %s' % ', '.join(left)[:300]
+    return line
+
+
+def items_from_states(states, allow, areas=None, siblings=None, now=None, plants=None, irrigation=None, bins=None, bins_checked=None):
     """Home Assistant's /api/states answer filtered to the allowlist and turned into the site's items, in allowlist order.
     areas: {light or appliance id: area name}; a light or appliance carries its area (its room) as `area`, nothing else does.
     siblings: {appliance id: the sensor id reading its time remaining}; an appliance carries that as `value`, unit min."""
@@ -690,6 +813,10 @@ def items_from_states(states, allow, areas=None, siblings=None, now=None, plants
         role = (irrigation or {}).get(eid) if kind == 'irrigation' else None
         if kind == 'irrigation' and role not in IRRIGATION_ROLES:
             continue   # 1.0.49: an irrigation item always carries its role (the site refuses one without)
+        if kind == 'bins':
+            role = (bins or {}).get(eid)
+            if role not in BIN_ROLES:
+                continue   # 1.0.57: a cart always carries its role; one listed by hand with no label is not sent
         if pm:   # 1.0.45 (R-0633): a reading as a sensor or battery reads, a grow light on or off only (never its brightness)
             state, value = to_state('light' if pm['role'] == 'light' else 'battery' if pm['role'] == 'battery' else 'sensor', s.get('state'), {})
             if pm['role'] == 'light':
@@ -741,6 +868,8 @@ def items_from_states(states, allow, areas=None, siblings=None, now=None, plants
             item['spots'], item['role'] = list(pm['spots']), pm['role']
         if role:
             item['role'] = role
+        if kind == 'bins' and bins_checked:
+            item['reported'] = bins_checked   # 1.0.57: the last cart check's time (the trash_check label)
         if not item['at']:
             continue
         if kind == 'frigate' and 'value' in item and item.get('unit') not in FRIGATE_UNITS:
@@ -765,7 +894,12 @@ def refuses_irrigation(code, ans):
     return code == 400 and isinstance(ans, dict) and 'irrigation' in str(ans.get('message', ''))
 
 
-def payload(items, reason, watching=None, version=True, reported=True, plants=True, irrigation=True):
+def refuses_bins(code, ans):
+    """True when the site answered 400 naming the bins kind (1.0.57): a site from before it. Pure."""
+    return code == 400 and isinstance(ans, dict) and 'bins' in str(ans.get('message', ''))
+
+
+def payload(items, reason, watching=None, version=True, reported=True, plants=True, irrigation=True, bins=True):
     """The push body. watching (a heartbeat only, at most hourly): the entity ids this add-on watches, for Site Status.
     addon (1.0.29): this add-on's VERSION, on every push, so Site Status can say when the house runs an older one; version=False
     leaves it out, for a site from before 1.0.29 that refuses the field."""
@@ -773,6 +907,8 @@ def payload(items, reason, watching=None, version=True, reported=True, plants=Tr
         items = [it for it in items if it.get('kind') != 'plant']
     if not irrigation:   # 1.0.49: a site that refuses the irrigation kind gets every other item
         items = [it for it in items if it.get('kind') != 'irrigation']
+    if not bins:   # 1.0.57: a site that refuses the bins kind gets every other item
+        items = [it for it in items if it.get('kind') != 'bins']
     if not reported:   # 1.0.34: a site that refuses `reported` gets the items without it
         items = [{k: v for k, v in it.items() if k != 'reported'} for it in items]
     b = {'v': 1, 'reason': reason, 'items': items[:MAX_ITEMS]}
@@ -1020,6 +1156,7 @@ def main():
     send_plants = True   # 1.0.45: plant items ride every push unless an older site refused the kind (until restart)
     all_irrigation = opts.get('all_irrigation', True) is not False   # 1.0.49 (R-0010 3.1): the Rachio entities
     send_irrigation, irrigation_said = True, None   # 1.0.49: irrigation items ride every push unless an older site refused the kind
+    blabeled, bins_at, bins_said, send_bins = None, None, None, True   # 1.0.57 (R-0631 3.2): the trash_cart and recycling_cart labels
     areas, areas_at, areas_for, cut_said = {}, None, (), None
     sibs, picked_said, acut_said = {}, None, None
     adev, adev_at, adev_for = {}, None, ()
@@ -1059,37 +1196,49 @@ def main():
             if iline != irrigation_said and iline:
                 log(iline)
             irrigation_said = iline
+            if bins_at is None or time.monotonic() - bins_at >= AREA_EVERY_S:
+                blabeled, bins_at = get_bins(tok), time.monotonic()
+            watch, broles, bleft = with_bins(states, watch, allow, blabeled)
+            bchecked = check_time(states, blabeled) if broles else None
+            bline = bins_line(broles, bleft) if (broles or bleft) else None
+            if bline != bins_said and bline:
+                log(bline)
+            bins_said = bline
             degree = {x.get('entity_id') for x in states if isinstance(x, dict) and is_degrees((x.get('attributes') or {}).get('unit_of_measurement'))} if isinstance(states, list) else set()
             lights = tuple(sorted(e for e, k in watch.items() if k in ('light', 'appliance', 'climate') or (k == 'sensor' and e in degree)))   # each one's room (1.0.36: zones and temperature sensors too)
             if lights != areas_for or areas_at is None or time.monotonic() - areas_at >= AREA_EVERY_S:
                 areas, areas_at, areas_for = get_areas(tok, list(lights)), time.monotonic(), lights
                 sibs = get_siblings(tok, [e for e in lights if watch.get(e) == 'appliance'])
-            items = items_from_states(states, watch, areas, sibs, time.time(), pmeta, iroles)
+            items = items_from_states(states, watch, areas, sibs, time.time(), pmeta, iroles, broles, bchecked)
             due = beat is None or time.monotonic() - beat >= HEARTBEAT_S
             send = items if due else changed(items, last)
             wl = watch_list(watch, states, opts, power_mod) if due and (watch_at is None or time.monotonic() - watch_at >= WATCH_EVERY_S) else None
             if send or due:
-                code, ans = push(url, payload(send, 'heartbeat' if due else 'change', wl, send_version, send_reported, send_plants, send_irrigation))
+                code, ans = push(url, payload(send, 'heartbeat' if due else 'change', wl, send_version, send_reported, send_plants, send_irrigation, send_bins))
                 if send_plants and refuses_plant(code, ans):   # a site from before 1.0.45 (a rollback): every push would be refused
                     log('the site does not take plant readings yet; pushes go without them until the add-on restarts')
                     send_plants = False
-                    code, ans = push(url, payload(send, 'heartbeat' if due else 'change', wl, send_version, send_reported, False, send_irrigation))
+                    code, ans = push(url, payload(send, 'heartbeat' if due else 'change', wl, send_version, send_reported, False, send_irrigation, send_bins))
                 if send_irrigation and refuses_irrigation(code, ans):   # a site from before 1.0.49 (a rollback)
                     log('the site does not take sprinkler readings yet; pushes go without them until the add-on restarts')
                     send_irrigation = False
-                    code, ans = push(url, payload(send, 'heartbeat' if due else 'change', wl, send_version, send_reported, send_plants, False))
+                    code, ans = push(url, payload(send, 'heartbeat' if due else 'change', wl, send_version, send_reported, send_plants, False, send_bins))
+                if send_bins and refuses_bins(code, ans):   # a site from before 1.0.57 (a rollback)
+                    log('the site does not take cart readings yet; pushes go without them until the add-on restarts')
+                    send_bins = False
+                    code, ans = push(url, payload(send, 'heartbeat' if due else 'change', wl, send_version, send_reported, send_plants, send_irrigation, False))
                 if send_reported and refuses_reported(code, ans):   # a site from before 1.0.34 (a rollback): every push would be refused
                     log('the site does not take last_reported yet; pushes go without it until the add-on restarts')
                     send_reported = False
-                    code, ans = push(url, payload(send, 'heartbeat' if due else 'change', wl, send_version, False, send_plants, send_irrigation))
+                    code, ans = push(url, payload(send, 'heartbeat' if due else 'change', wl, send_version, False, send_plants, send_irrigation, send_bins))
                 if send_version and code == 400 and 'addon' in str(ans.get('message', '')):   # a site before 1.0.29: send without the version
                     log('the site does not take the add-on version yet; pushes go without it until the add-on restarts')
                     send_version = False
-                    code, ans = push(url, payload(send, 'heartbeat' if due else 'change', wl, False, send_reported, send_plants, send_irrigation))
+                    code, ans = push(url, payload(send, 'heartbeat' if due else 'change', wl, False, send_reported, send_plants, send_irrigation, send_bins))
                 if wl is not None and code == 400:   # a site before 1.0.11 refuses the list: send the heartbeat without it, try the list in an hour
                     log('the site refused the watch list (%s); sent the heartbeat without it' % str(ans.get('message', ''))[:120])
                     watch_at, wl = time.monotonic(), None
-                    code, ans = push(url, payload(send, 'heartbeat', None, send_version, send_reported, send_plants, send_irrigation))
+                    code, ans = push(url, payload(send, 'heartbeat', None, send_version, send_reported, send_plants, send_irrigation, send_bins))
                 if code == 200:
                     line, behind_said = behind_line(ans, behind_said)
                     if line:
