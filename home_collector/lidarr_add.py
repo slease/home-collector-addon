@@ -17,6 +17,9 @@ site with any other top-level field is refused whole too.
                  (lidarr_profile, 4: the owner's lossless pick 11/20/26), metadata profile (lidarr_metadata_profile, 1) and root
                  folder (lidarr_root: a path, or a root folder's name; blank is the root folder named Music, else the first),
                  monitored, monitor "none" and monitorNewItems "none", no search: the artist is there, no album is wanted yet.
+  artist_latest {mbid}  a household request (R-0479 2.3, the owner's pick 11/28/26: its newest album): the same add, with monitor
+                 "latest" and searchForMissingAlbums true, so Lidarr watches the newest album and searches for it once the artist's
+                 albums are read (the album's own id is not known until then, so the search rides the add).
   album {mbid}   (a MusicBrainz release-group id) GET /api/v1/album/lookup?term=lidarr:<mbid>, the one result whose
                  foreignAlbumId is that id. Already in Lidarr (GET /api/v1/album?foreignAlbumId=<mbid>, since the
                  lookup carries no id): PUT /api/v1/album/monitor for it, then search. Else POST
@@ -45,7 +48,7 @@ UA = 'lease-home-collector/lidarr-add-1'
 TIMEOUT = 30
 MAX_ACTIONS = 10
 FIELDS = ('id', 'kind', 'mbid', 'term', 'dry')
-KINDS = ('artist', 'album')
+KINDS = ('artist', 'album', 'artist_latest')   # artist_latest: a household request, the artist with its newest album (the owner, 11/28/26)
 MBID = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 ACTION_ID = re.compile(r'^la-\d{1,20}$')
 
@@ -153,10 +156,11 @@ class Lidarr:
         p = self.get('/api/v1/qualityprofile/%d' % self.profile)
         return _text(p.get('name'), 60) if isinstance(p, dict) and p.get('name') else 'profile %d' % self.profile
 
-    def artist_fields(self, artist, path, albums=None):
-        """An artist block for an add: Lidarr's lookup answer plus the options' profiles and root folder, nothing else monitored."""
+    def artist_fields(self, artist, path, albums=None, latest=False):
+        """An artist block for an add: Lidarr's lookup answer plus the options' profiles and root folder, nothing else monitored;
+        latest (a household request): Lidarr watches the newest album only and searches for it once the artist is in."""
         a = dict(artist) if isinstance(artist, dict) else {}
-        opts = {'monitor': 'none', 'searchForMissingAlbums': False}
+        opts = {'monitor': 'latest', 'searchForMissingAlbums': True} if latest else {'monitor': 'none', 'searchForMissingAlbums': False}
         if albums:
             opts['albumsToMonitor'] = list(albums)
         a.update(qualityProfileId=self.profile, metadataProfileId=self.meta, rootFolderPath=path, monitored=True,
@@ -170,6 +174,9 @@ class Lidarr:
     def do(self, a):
         """One action. Returns { ok, dry, message, lidarr_id? }."""
         kind, mbid, dry = a['kind'], a['mbid'], a['dry']
+        latest = kind == 'artist_latest'
+        if latest:
+            kind = 'artist'
         found = self.lookup(kind, mbid)
         if not found:
             return {'ok': False, 'dry': dry, 'message': 'Lidarr did not find that %s by its MusicBrainz id' % kind}
@@ -195,9 +202,9 @@ class Lidarr:
             return {'ok': False, 'dry': dry, 'message': 'Lidarr has no root folder to add to' + (' named in lidarr_root' if self.root_opt else '')}
         if dry:
             return {'ok': True, 'dry': True, 'message': 'dry run: would add %s (%s, root folder %s)%s' % (
-                name, self.profile_name(), root_name, ', then search for it' if kind == 'album' else ', with no album wanted yet')}
+                name, self.profile_name(), root_name, ', then search for it' if kind == 'album' else ', with its newest album, then search for it' if latest else ', with no album wanted yet')}
         if kind == 'artist':
-            body = self.artist_fields(found, path)
+            body = self.artist_fields(found, path, latest=latest)
             status, data = self.call('POST', '/api/v1/artist', body)
         else:
             body = dict(found, monitored=True, addOptions={'searchForNewAlbum': False},
@@ -209,7 +216,7 @@ class Lidarr:
                 return {'ok': True, 'dry': False, 'message': name + ' is already in Lidarr'}
             return {'ok': False, 'dry': False, 'message': 'Lidarr refused the add of %s: HTTP %d' % (name, status)}
         if kind == 'artist':
-            return {'ok': True, 'dry': False, 'lidarr_id': ans['id'], 'message': 'added ' + name}
+            return {'ok': True, 'dry': False, 'lidarr_id': ans['id'], 'message': 'added ' + name + ('; its newest album is wanted and searched for' if latest else '')}
         ok = self.search(ans['id'])
         return {'ok': True, 'dry': False, 'lidarr_id': ans['id'], 'message': 'added ' + name + ('; searching' if ok else '; the search did not start')}
 
