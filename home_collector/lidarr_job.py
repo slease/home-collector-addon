@@ -145,9 +145,33 @@ def wanted_rows(records):
     return out[:MAX_WANTED]
 
 
+# A release name's tags (1.0.56): what is inside brackets, a format or source word, and a trailing "-GROUP". A queue record Lidarr has
+# not matched to an album has no album, so its title is the release name; plain_title keeps the artist and album words only.
+_TAG = re.compile(r'\[[^\]]*\]|\{[^}]*\}|\((?=[^)]*\b(?:flac|mp3|aac|alac|web|cd|vinyl|lossless|\d{2,3}\s*k(?:bps)?|v0|v2|320|24\s*bit|16\s*bit|\d{2}(?:\.\d)?\s*khz|deluxe edition remaster)\b)[^)]*\)', re.I)
+_WORDS = re.compile(r'\b(?:flac|mp3|aac|alac|web(?:-?dl)?|cd(?:rip)?|vinyl|lossless|\d{3}\s*k(?:bps)?|v0|v2|24\s*bit|16\s*bit|\d{2}(?:\.\d)?\s*khz)\b', re.I)
+
+
+def plain_title(v, n=200):
+    """A release name to plain words, "Zed Band - Newer EP (2026) [FLAC 24bit]-GRP" -> "Zed Band - Newer EP (2026)". Pure."""
+    t = str(v or '').strip()
+    t = re.sub(r'-[A-Za-z0-9]{2,20}$', '', t)
+    if ' ' not in t and ('.' in t or '_' in t or '-' in t):   # a scene name: Artist-Album-WEB-FLAC-2026
+        parts = [re.sub(r'[._]+', ' ', x).strip() for x in t.split('-')]
+        parts = [x for x in parts if x and not _WORDS.fullmatch(x) and not re.fullmatch(r'\(?\d{4}\)?|\(?[A-Z0-9]{2,12}\)?', x)]
+        t = ' - '.join(parts[:2])
+    t = _TAG.sub(' ', t)
+    t = _WORDS.sub(' ', t)
+    t = re.sub(r'\(\s*\)', ' ', t)
+    t = re.sub(r'\s+', ' ', t).strip(' -_.')
+    return t[:n]
+
+
 def queue_rows(records):
     """Lidarr's download queue to one row per album, percent done from size and sizeleft, at most MAX_QUEUE. No download client,
-    indexer, path, quality or error text. Pure."""
+    indexer, path, quality or error text. Pure.
+    1.0.56 (R-0479; Home Assistant counted 15 queued while the report sent 0): a download Lidarr has not matched to an album
+    (no albumId, or no album object) is kept too, with album_id None and its release name turned into plain words
+    (plain_title); downloads with the same plain title are one row."""
     rows = {}
     for r in records if isinstance(records, list) else []:
         if not isinstance(r, dict):
@@ -155,16 +179,21 @@ def queue_rows(records):
         alb = _int(r.get('albumId'), 1)
         album = r.get('album') if isinstance(r.get('album'), dict) else {}
         title = _text(album.get('title'), 200)
-        if not alb or not title:
+        if not title:
+            title = _text(plain_title(r.get('title')), 200)
+        if not title:   # last, the artist's name alone (04.30's order put it before the release name, which carries the album too)
+            title = _artist_name(r) or ''
+        if not title:
             continue
+        key = ('a', alb) if alb else ('t', title.lower())
         size, left = r.get('size'), r.get('sizeleft')
         pct = None
         if isinstance(size, (int, float)) and not isinstance(size, bool) and size > 0 and isinstance(left, (int, float)) and not isinstance(left, bool):
             pct = max(0, min(100, int(round((size - left) * 100.0 / size))))
         status = str(r.get('status') or '').lower()
-        row = rows.get(alb)
+        row = rows.get(key)
         if row is None:   # a release in several downloads: one row, the least done
-            rows[alb] = {'album_id': alb, 'artist_id': _int(r.get('artistId'), 1), 'artist': _artist_name(r), 'title': title,
+            rows[key] = {'album_id': alb, 'artist_id': _int(r.get('artistId'), 1), 'artist': _artist_name(r), 'title': title,
                          'percent': pct, 'status': status if status in QUEUE_STATUS else None, 'eta': _iso(r.get('estimatedCompletionTime'))}
         elif pct is not None and (row['percent'] is None or pct < row['percent']):
             row['percent'] = pct
@@ -175,7 +204,7 @@ def queue_rows(records):
 def run(cfg, now, http=None):
     """One pass from the add-on's loop. Returns the new state; its 'log' holds this pass's lines (no secret in any of them)."""
     state = dict(cfg.get('state')) if isinstance(cfg.get('state'), dict) else {}
-    state['log'] = _pass(cfg, now, _Net(http or default_http), state)
+    state['log'] = _pass(cfg, now, _Net(http or default_http), state, http or default_http)
     for line in state['log']:
         print('[home-collector] ' + line, flush=True)
     if state['log']:
@@ -185,7 +214,17 @@ def run(cfg, now, http=None):
     return state
 
 
-def _pass(cfg, now, http, state):
+def _adds():
+    """lidarr_add.py beside this file, loaded by its path (collector.py loads job modules the same way; no sys.path needed)."""
+    import importlib.util
+    import os
+    spec = importlib.util.spec_from_file_location('lidarr_add', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'lidarr_add.py'))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def _pass(cfg, now, http, state, raw=None):
     site = site_base(cfg)
     base, key = str(cfg.get('lidarr_url') or '').strip().rstrip('/'), str(cfg.get('lidarr_key') or '').strip()
     if not site:
@@ -194,23 +233,29 @@ def _pass(cfg, now, http, state):
         return ['lidarr: Lidarr not set in the options']
     if not (base.startswith('http://') or base.startswith('https://')):
         return ['lidarr: lidarr_url must start with http:// or https://; nothing sent']
+    pre = []
+    if raw is not None:   # 1.0.56: the owner's adds, every pass (lidarr_add.py); a real add sends the report at once
+        pre, added = _adds().actions(cfg, site, raw)
+        if added:
+            state['lidarr_at'] = 0
     if now - float(state.get('lidarr_at') or 0) < EVERY_S:
-        return []
+        return pre
     state['lidarr_at'] = now   # stamped before the work, so a failing run also waits
     hdr = {'X-Api-Key': key}
     get = lambda path: _json(*http.request('GET', base + path, hdr, None))
     artists = get('/api/v1/artist')
     if not isinstance(artists, list):
-        return ['lidarr: Lidarr did not answer the artist list; nothing sent']
+        return pre + ['lidarr: Lidarr did not answer the artist list; nothing sent']
     body = {'v': 1, 'artists': artist_rows(artists)}
-    lines = []
+    lines = list(pre)
     wanted = _records(get('/api/v1/wanted/missing?' + urllib.parse.urlencode({'page': 1, 'pageSize': MAX_WANTED, 'sortKey': 'releaseDate',
                                                                                  'sortDirection': 'descending', 'includeArtist': 'true', 'monitored': 'true'})))
     if wanted is not None:
         body['wanted'] = wanted_rows(wanted)
     else:
         lines.append('lidarr: wanted albums not read; not sent')
-    queue = _records(get('/api/v1/queue?' + urllib.parse.urlencode({'page': 1, 'pageSize': MAX_QUEUE, 'includeArtist': 'true', 'includeAlbum': 'true'})))
+    queue = _records(get('/api/v1/queue?' + urllib.parse.urlencode({'page': 1, 'pageSize': MAX_QUEUE, 'includeArtist': 'true', 'includeAlbum': 'true',
+                                                                  'includeUnknownArtistItems': 'true'})))
     if queue is not None:
         body['queue'] = queue_rows(queue)
     else:

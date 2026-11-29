@@ -1,5 +1,5 @@
 name: Home collector
-version: "1.0.54"
+version: "1.0.56"
 slug: home_collector
 description: Sends allowlisted Home Assistant states to theleases.org, and plays, pauses and skips on the Sonos speakers it is told to.
 url: https://theleases.org/
@@ -82,6 +82,12 @@ options:
   # Settings, General, API Key, pasted here only; it stays on this machine and is never sent or logged.
   lidarr_url: ""
   lidarr_key: ""
+  # 1.0.56 (R-0479 2.1, 2.2): the owner's adds from the site. Lidarr's quality profile id (4: lossless, the owner's pick 11/20/26), metadata
+  # profile id (1: Standard), and the root folder by path or name (blank: the root folder named Music, else the first). Adds are
+  # dry runs until the owner turns them on at the site; nothing is ever deleted or unmonitored.
+  lidarr_profile: 4
+  lidarr_metadata_profile: 1
+  lidarr_root: ""
   # The home theater's media_player (the Apple TV), for the poster screen's Now showing (R-0018 3.4). Blank: off.
   poster_player: ""
   # The owner's Plex account id, for their Plex music plays in the Listening log (R-0018 3.5) and their album covers (1.0.18, R-0447). Blank sends none.
@@ -162,6 +168,9 @@ schema:
   sonarr_key: password?
   lidarr_url: str?
   lidarr_key: password?
+  lidarr_profile: int(1,)?
+  lidarr_metadata_profile: int(1,)?
+  lidarr_root: str?
   bookshelf_url: str?
   bookshelf_key: password?
   bookshelf_profile: int(1,)?
