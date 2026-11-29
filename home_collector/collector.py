@@ -35,7 +35,7 @@ FRIGATE_UNITS = ('ms', '%')   # 1.0.46: a frigate reading in any other unit is n
 MAX_ITEMS = 200
 
 
-VERSION = '1.0.53'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
+VERSION = '1.0.54'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
 
 
 def log(msg):
@@ -852,6 +852,7 @@ JOBS = [
     {'name': 'tv', 'module': 'tv_job', 'needs': ('sonarr_url', 'sonarr_key'), 'every': 300},   # read only: Sonarr's shows, first-time imports and calendar, posted at most hourly by tv_job.py itself (R-0412)
     {'name': 'power', 'module': 'power_job', 'needs': ('push_url',), 'every': 5, 'tick': True},   # read only: every power and energy sensor, sampled each minute, posted as 5-minute buckets (R-0416), and live watts with the Powerwall gateway's readings every 5 s (1.0.14; 10 s in 1.0.12; only when changed, at least every 60 s); all_power: false turns it off
     {'name': 'motion', 'module': 'motion_job', 'needs': ('push_url',), 'every': 5, 'tick': True},   # read only: the motion sensors and each motion automation's timer (timer.*_motion_off), every 5 s when changed, at least every 60 s (1.0.19, R-0448); all_motion: false turns it off
+    {'name': 'detect', 'module': 'detect_job', 'needs': ('push_url',), 'every': 5, 'tick': True},   # read only: the detection sensors the detections option lists, state and last_changed only, every 5 s when changed, open ones at least every 60 s (1.0.50, R-0320 6.5); an empty list sends nothing
     {'name': 'nowplaying', 'module': 'nowplaying_job', 'needs': ('push_url', 'poster_player'), 'every': 5, 'tick': True},   # read only: what the home theater's player plays, each poll, for the poster screen (R-0018 3.4)
     {'name': 'clients', 'module': 'clients_job', 'needs': ('push_url',), 'every': 900},   # read only: the router's client list (ASUSWRT device_trackers), every 15 minutes (R-0164 0.1); all_router_clients: false turns it off
     {'name': 'plays', 'module': 'plays_job', 'needs': ('push_url', 'plex_url', 'plex_token', 'plex_account_id'), 'every': 300},   # read only: the owner's Plex music plays for the Listening log, every 5 minutes (R-0018 3.5; every 15 before 1.0.13)

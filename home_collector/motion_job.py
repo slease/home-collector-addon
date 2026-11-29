@@ -132,13 +132,16 @@ def is_sensor(s):
     return a.get('device_class') in MOTION_CLASSES
 
 
-def select(states):
-    """(sensors, timers) to send, each sorted by entity id and capped, with only the fields above. Pure."""
+def select(states, skip=()):
+    """(sensors, timers) to send, each sorted by entity id and capped, with only the fields above. skip: entity ids never sent here
+    (1.0.54: the camera detection sensors the detections option lists ride the detection job, behind the site's camera switch). Pure."""
     sensors, timers = [], []
     for s in states if isinstance(states, list) else []:
         if not isinstance(s, dict) or not isinstance(s.get('entity_id'), str):
             continue
         eid = s['entity_id']
+        if eid in skip:
+            continue
         a = s.get('attributes') if isinstance(s.get('attributes'), dict) else {}
         name = clean(a.get('friendly_name'), 80)
         if is_sensor(s):
@@ -191,7 +194,8 @@ def run(cfg, now, http):
     if not isinstance(states, list):
         state['log'] = []
         return state
-    sensors, timers = select(states)
+    skip = {d.get('entity') for d in (cfg.get('detections') or []) if isinstance(d, dict) and isinstance(d.get('entity'), str)}
+    sensors, timers = select(states, skip)
     found = '%d,%d' % (len(sensors), len(timers))
     if found != state.get('found'):   # once per change: how many were found (counts only)
         state['found'] = found
