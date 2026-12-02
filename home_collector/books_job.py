@@ -477,6 +477,53 @@ def kobo_send(bs, cfg, a, site, http):
     return {'id': a['id'], 'ok': False, 'message': 'the site did not take the file (HTTP %d)' % status}
 
 
+COPIES_PER_PASS = 5   # the site's copy (1.0.59, R-0568 4.6): at most this many files a 5-minute pass, so the first 149 take about 2.5 hours
+
+
+def copy_pass(bs, cfg, site, http):
+    """Upload the files the site has no copy of yet: the site names the books (GET /books/copies), each is found through Bookshelf
+    and read read only from the books share exactly as Send to Kobo reads it, then posted to /books/copy/<id>. Returns log lines
+    (counts and reasons only: never a path, a file name or a title)."""
+    base = kobo_dir(cfg)
+    if not base or not kobo_share(cfg):
+        return []
+    try:
+        ans = _json(*http('GET', site + '/books/copies', {'User-Agent': UA, 'Accept': 'application/json'}, None)) or {}
+    except (OSError, ValueError):
+        return ['books: site copies: the site was not reached']
+    ids = [i for i in (ans.get('books') or [] if isinstance(ans, dict) else []) if _int(i) is not None][:COPIES_PER_PASS]
+    if not ids:
+        return []
+    kept, refused = 0, []
+    for bid in ids:
+        try:
+            files = bs.get('/api/v1/bookfile?' + urllib.parse.urlencode({'bookId': bid}))
+        except (OSError, ValueError):
+            files = None
+        path = kobo_pick(files, bid) if isinstance(files, list) else None
+        if not path:
+            refused.append('no EPUB, KEPUB or PDF')
+            continue
+        kind, data = kobo_read(path, bs.root, base)
+        if not kind:
+            refused.append(data)
+            continue
+        hdr = {'Content-Type': 'application/octet-stream', 'User-Agent': UA, 'Accept': 'application/json', 'X-Book-Format': kind}
+        try:
+            status, _ = http('POST', site + '/books/copy/%d' % bid, hdr, data, timeout=120)
+        except (OSError, ValueError) as e:
+            refused.append('the site was not reached (%s)' % type(e).__name__)
+            continue
+        if 200 <= status < 300:
+            kept += 1
+        else:
+            refused.append('the site answered HTTP %d' % status)
+    line = 'books: site copies: %d of %d uploaded' % (kept, len(ids))
+    if refused:
+        line += '; not sent: ' + ', '.join(sorted(set(refused)))
+    return [line]
+
+
 def lookup_rows(items):
     """Bookshelf's lookup to the house link's rows (src/house-link.js checkBooks): at most LOOKUP_MAX. Pure."""
     out, seen = [], set()
@@ -682,6 +729,7 @@ def _pass(cfg, now, http, state):
         if results:
             status, _ = post('/books/done', {'v': 1, 'results': results})
             lines.append('books: %d actions answered, %d ok, site answered %d' % (len(results), sum(1 for r in results if r['ok']), status))
+        lines += copy_pass(bs, cfg, site, http)
     if added or _due(state, 'books_report_at', REPORT_EVERY_S, now):
         state['books_report_at'] = now   # stamped before the work, so a failing run also waits
         lines += report_pass(bs, now, post, cfg)
