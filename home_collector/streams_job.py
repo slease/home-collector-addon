@@ -21,6 +21,8 @@ began playing, each gap at most PLAY_GAP_MAX_S, so a stream's played seconds com
     fail_reason      (1.0.6, only when a sample failed) the last failure's short reason: "HTTP 401", the exception's class
                      name, or "not JSON, looks like XML or HTML"; never the address or the token. The log gets one line per
                      distinct failure, not one a minute.
+    server           (1.0.61, R-0648 1.3) the version Plex Media Server says it runs, read from Plex's own /identity about once an
+                     hour (IDENTITY_EVERY_S), such as 1.41.3.9314-a0bfb8370, for the site's Plex version line; nothing else from it
 NEVER sent: an IP or server address, a token, the player's machine identifier or its own name, a file path.
 A session is posted while it plays and once more after it stops (active false), then forgotten here.
 From 1.0.12 a post with no session and no failed sample is skipped when the last good post had no session either, but one still
@@ -31,6 +33,7 @@ Python 3 standard library only. Plex's sessions shape (MediaContainer.Metadata[]
 TranscodeSession) is from memory of its API, NOT checked against a live server; every field is read as optional.
 """
 import json
+import re
 import urllib.error
 import urllib.request
 
@@ -40,6 +43,8 @@ FAST_TIMEOUT_S = 5     # 1.0.27: the job runs on the fast path, so neither call 
 PLAY_GAP_MAX_S = 180   # 1.0.16: samples are a minute apart; a longer gap (Plex not answering, the add-on restarting) counts at most this
 MAX_SESSIONS = 60
 UA = 'lease-home-collector/streams-1'
+IDENTITY_EVERY_S = 60 * 60   # 1.0.61: Plex's version, read about once an hour
+PMS_RE = re.compile(r'^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,6}-[0-9a-f]{6,12}$')
 TEXT_OK = set('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 ._+()-')
 
 
@@ -209,6 +214,8 @@ def payload(state):
     body = {'v': 1, 'sessions': out[:MAX_SESSIONS * 2], 'samples': int(state.get('samples') or 0), 'failed': int(state.get('failed') or 0)}
     if body['failed'] and state.get('fail_reason'):
         body['fail_reason'] = state['fail_reason']
+    if isinstance(state.get('server'), str) and PMS_RE.match(state['server']):   # 1.0.61
+        body['server'] = state['server']
     return body
 
 
@@ -221,6 +228,18 @@ def quiet(state, now):
     if state.get('closed') or state.get('open') or int(state.get('failed') or 0):
         return False
     return state.get('last_count') == 0 and now - float(state.get('sent_at') or 0) < QUIET_EVERY_S
+
+
+def server_version(base, tok, hdr, http):
+    """1.0.61 (R-0648 1.3): the version Plex Media Server says it runs, from its /identity, or None. Only the version is kept."""
+    try:
+        status, data = http('GET', base + '/identity', dict(hdr, **{'X-Plex-Token': tok}), None, FAST_TIMEOUT_S)
+    except (OSError, ValueError):
+        return None
+    got = _json(status, data)
+    mc = got.get('MediaContainer') if isinstance(got, dict) else None
+    v = mc.get('version') if isinstance(mc, dict) else None
+    return v if isinstance(v, str) and PMS_RE.match(v) else None
 
 
 def run(cfg, now, http=None):
@@ -250,6 +269,11 @@ def run(cfg, now, http=None):
         state['fail_reason'] = reason
     elif state.get('fail_reason') and not int(state.get('failed') or 0):
         state.pop('fail_reason', None)
+    if not reason and now - float(state.get('server_at') or 0) >= IDENTITY_EVERY_S:
+        state['server_at'] = now   # once an hour whatever the answer, so a Plex that refuses /identity is not asked every 15 seconds
+        v = server_version(base, tok, hdr, http)
+        if v:
+            state['server'] = v
     before = signature(state)
     fold(state, [r for r in (one(x) for x in rows) if r] if isinstance(rows, list) else None, now)
     since = now - float(state.get('posted_at') or 0)
