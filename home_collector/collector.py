@@ -31,13 +31,16 @@ KINDS = ('door', 'sensor', 'presence', 'battery', 'device_online', 'media', 'nas
          # 1.0.49 (R-0010 3.1): the Rachio sprinkler controller's zones, standby, rain delay and rain sensor, on or off, with a role
          'irrigation',
          # 1.0.57 (R-0631 3.2): a trash cart at the street, found by its Home Assistant label, curb, not_out or unknown, with a role
-         'bins')
+         'bins',
+         # 1.0.63 (R-0645 2.4): a Trim Lights controller, Home Assistant's template sensor for one WLED controller (online or
+         # offline) with the agreed attributes sent as `led` (led_of below); for the site's Trim Lights page
+         'led_controller')
 NUMERIC = ('sensor', 'battery', 'router_client', 'printer', 'water_heater', 'frigate')
 FRIGATE_UNITS = ('ms', '%')   # 1.0.46: a frigate reading in any other unit is not sent (the site refuses the whole push for one)   # printer: a toner or drum level, percent
 MAX_ITEMS = 200
 
 
-VERSION = '1.0.62'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
+VERSION = '1.0.63'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
 
 
 def log(msg):
@@ -153,6 +156,12 @@ def to_state(kind, state, attrs):
             return 'alarm', None
         if s in ('off', 'clear', 'ok', 'normal', 'idle', 'safe', 'standby'):
             return 'ok', None
+        return 'unknown', None
+    if kind == 'led_controller':   # 1.0.63: Home Assistant's template sensor says online or offline; unavailable is offline
+        if s in ('online', 'on', 'connected'):
+            return 'online', None
+        if s in ('offline', 'off', 'unavailable', 'disconnected'):
+            return 'offline', None
         return 'unknown', None
     if kind == 'camera':   # 1.0.46 (R-0320 6.2): unavailable means Frigate (or the camera) lost it: offline, as camera health counts it
         if s == 'unavailable':
@@ -791,6 +800,96 @@ def bins_line(roles, left):
     return line
 
 
+# 1.0.63 (R-0645 2.4): a Trim Lights controller's state. Home Assistant's template sensor (04.30's side) carries these attributes;
+# only these leave the house, each checked the way the site checks it (checkLed in src/trim-lights.js), so one bad field is sent as
+# null (or one bad list entry left out) instead of the site refusing the whole push.
+LED_BOOLS = ('on', 'schedule_enabled', 'holidays_enabled')
+LED_NAMES = ('look', 'schedule_look', 'look_override', 'effect')
+LED_MAX = {'presets': 60, 'sections': 8, 'holidays': 20, 'colors': 5}
+HEX6 = re.compile(r'^#[0-9a-f]{6}$')
+MMDD = re.compile(r'^(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$')
+
+
+def led_name(v):
+    """A short name, or None. Pure."""
+    if not isinstance(v, str):
+        return None
+    v = ' '.join(v.split())
+    return v[:60] if v and not re.search(r'[<>{}]', v) else None
+
+
+def led_bool(v):
+    if isinstance(v, bool):
+        return v
+    s = str(v).lower() if isinstance(v, str) else ''
+    return True if s in ('on', 'true') else False if s in ('off', 'false') else None
+
+
+def led_num(v, lo, hi):
+    v = number(v) if not isinstance(v, bool) else None
+    return v if v is not None and lo <= v <= hi else None
+
+
+def led_of(attrs):
+    """The `led` object from the controller sensor's attributes. Pure."""
+    a = attrs if isinstance(attrs, dict) else {}
+    out = {}
+    for k in LED_BOOLS:
+        out[k] = led_bool(a.get(k))
+    for k in LED_NAMES:
+        out[k] = led_name(a.get(k))
+    b = led_num(a.get('brightness_pct'), 0, 100)
+    out['brightness_pct'] = int(round(b)) if b is not None else None
+    c = led_num(a.get('brightness_cap'), 1, 100)
+    out['brightness_cap'] = int(round(c)) if c is not None else None
+    rgb = a.get('rgb')
+    out['rgb'] = [int(x) for x in rgb] if isinstance(rgb, (list, tuple)) and len(rgb) == 3 and all(isinstance(x, (int, float)) and not isinstance(x, bool) and 0 <= x <= 255 and x == int(x) for x in rgb) else None
+    t = str(a.get('off_time') or '')[:5]
+    out['off_time'] = t if re.match(r'^([01][0-9]|2[0-3]):[0-5][0-9]$', t) else None
+    for k in ('watts_estimated', 'watts_measured'):
+        w = led_num(a.get(k), 0, 2000)
+        out[k] = round(w, 1) if w is not None else None
+    presets = []
+    for p in (a.get('presets') if isinstance(a.get('presets'), list) else [])[:LED_MAX['presets']]:
+        p = p if isinstance(p, dict) else {'name': p}
+        n = led_name(p.get('name'))
+        if not n:
+            continue
+        cols = [str(x).lower() for x in (p.get('colors') if isinstance(p.get('colors'), list) else []) if isinstance(x, str) and HEX6.match(str(x).lower())][:LED_MAX['colors']]
+        presets.append({'name': n, 'colors': cols, 'effect': led_name(p.get('effect'))})
+    out['presets'] = presets
+    sections, ids = [], set()
+    for x in (a.get('sections') if isinstance(a.get('sections'), list) else [])[:LED_MAX['sections']]:
+        if not isinstance(x, dict) or not led_name(x.get('name')):
+            continue
+        i = x.get('id')
+        i = str(int(i)) if isinstance(i, (int, float)) and not isinstance(i, bool) and i == int(i) and 0 <= i <= 31 else str(i or '').lower()
+        if not re.match(r'^[a-z0-9_]{1,30}$', i) or i in ids:
+            continue
+        ids.add(i)
+        sections.append({'id': i, 'name': led_name(x.get('name')), 'on': led_bool(x.get('on')), 'look': led_name(x.get('look')), 'follows': led_bool(x.get('follows'))})
+    out['sections'] = sections
+    hols = []
+    for h in (a.get('holidays') if isinstance(a.get('holidays'), list) else [])[:LED_MAX['holidays']]:
+        if not isinstance(h, dict) or not led_name(h.get('name')) or not MMDD.match(str(h.get('start') or '')):
+            continue
+        end = str(h.get('end') or h.get('start'))
+        hols.append({'name': led_name(h.get('name')), 'start': str(h['start']), 'end': end if MMDD.match(end) else str(h['start'])})
+    out['holidays'] = hols
+    return out
+
+
+def led_sig(led):
+    """What counts as a change for a controller: everything but small swings in watts (rounded to 10 W), which ride the heartbeat."""
+    if not isinstance(led, dict):
+        return None
+    d = dict(led)
+    for k in ('watts_estimated', 'watts_measured'):
+        if isinstance(d.get(k), (int, float)):
+            d[k] = int(round(d[k] / 10.0)) * 10
+    return json.dumps(d, sort_keys=True, separators=(',', ':'))
+
+
 def items_from_states(states, allow, areas=None, siblings=None, now=None, plants=None, irrigation=None, bins=None, bins_checked=None):
     """Home Assistant's /api/states answer filtered to the allowlist and turned into the site's items, in allowlist order.
     areas: {light or appliance id: area name}; a light or appliance carries its area (its room) as `area`, nothing else does.
@@ -870,6 +969,8 @@ def items_from_states(states, allow, areas=None, siblings=None, now=None, plants
             item['role'] = role
         if kind == 'bins' and bins_checked:
             item['reported'] = bins_checked   # 1.0.57: the last cart check's time (the trash_check label)
+        if kind == 'led_controller':
+            item['led'] = led_of(attrs)   # 1.0.63: the agreed attributes only, checked here as the site checks them
         if not item['at']:
             continue
         if kind == 'frigate' and 'value' in item and item.get('unit') not in FRIGATE_UNITS:
@@ -892,6 +993,11 @@ def refuses_plant(code, ans):
 def refuses_irrigation(code, ans):
     """True when the site answered 400 naming the irrigation kind (1.0.49): a site from before it. Pure."""
     return code == 400 and isinstance(ans, dict) and 'irrigation' in str(ans.get('message', ''))
+
+
+def refuses_leds(code, ans):
+    """True when the site answered 400 naming the led_controller kind (1.0.63): a site from before it. Pure."""
+    return code == 400 and isinstance(ans, dict) and 'led_controller' in str(ans.get('message', ''))
 
 
 def refuses_bins(code, ans):
@@ -937,9 +1043,14 @@ def watch_list(watch, states, opts, power_mod=None):
     return sorted(ids)[:MAX_WATCHING]
 
 
+def sig(it):
+    """What was sent for one item: its state and value, and a light controller's state (1.0.63). Pure."""
+    return (it.get('state'), it.get('value'), led_sig(it.get('led')))
+
+
 def changed(items, last):
-    """The items whose state or value differs from what was last sent (last: {id: (state, value)})."""
-    return [it for it in items if last.get(it['id']) != (it.get('state'), it.get('value'))]
+    """The items whose state or value differs from what was last sent (last: {id: sig(item)})."""
+    return [it for it in items if last.get(it['id']) != sig(it)]
 
 
 def get_states(tok):
@@ -1158,6 +1269,7 @@ def main():
     all_irrigation = opts.get('all_irrigation', True) is not False   # 1.0.49 (R-0010 3.1): the Rachio entities
     send_irrigation, irrigation_said = True, None   # 1.0.49: irrigation items ride every push unless an older site refused the kind
     blabeled, bins_at, bins_said, send_bins = None, None, None, True   # 1.0.57 (R-0631 3.2): the trash_cart and recycling_cart labels
+    send_leds = True   # 1.0.63 (R-0645 2.4): light controllers ride every push unless an older site refused the kind (until restart)
     areas, areas_at, areas_for, cut_said = {}, None, (), None
     sibs, picked_said, acut_said = {}, None, None
     adev, adev_at, adev_for = {}, None, ()
@@ -1211,6 +1323,8 @@ def main():
                 areas, areas_at, areas_for = get_areas(tok, list(lights)), time.monotonic(), lights
                 sibs = get_siblings(tok, [e for e in lights if watch.get(e) == 'appliance'])
             items = items_from_states(states, watch, areas, sibs, time.time(), pmeta, iroles, broles, bchecked)
+            if not send_leds:
+                items = [it for it in items if it.get('kind') != 'led_controller']
             due = beat is None or time.monotonic() - beat >= HEARTBEAT_S
             send = items if due else changed(items, last)
             wl = watch_list(watch, states, opts, power_mod) if due and (watch_at is None or time.monotonic() - watch_at >= WATCH_EVERY_S) else None
@@ -1228,6 +1342,11 @@ def main():
                     log('the site does not take cart readings yet; pushes go without them until the add-on restarts')
                     send_bins = False
                     code, ans = push(url, payload(send, 'heartbeat' if due else 'change', wl, send_version, send_reported, send_plants, send_irrigation, False))
+                if send_leds and refuses_leds(code, ans):   # a site from before 1.0.63 (a rollback)
+                    log('the site does not take light controllers yet; pushes go without them until the add-on restarts')
+                    send_leds = False
+                    send = [it for it in send if it.get('kind') != 'led_controller']
+                    code, ans = push(url, payload(send, 'heartbeat' if due else 'change', wl, send_version, send_reported, send_plants, send_irrigation, send_bins))
                 if send_reported and refuses_reported(code, ans):   # a site from before 1.0.34 (a rollback): every push would be refused
                     log('the site does not take last_reported yet; pushes go without it until the add-on restarts')
                     send_reported = False
@@ -1245,7 +1364,7 @@ def main():
                     if line:
                         log(line)
                     for it in send:
-                        last[it['id']] = (it.get('state'), it.get('value'))
+                        last[it['id']] = sig(it)
                     if due:
                         beat = time.monotonic()
                     if wl is not None:

@@ -1,5 +1,5 @@
 name: Home collector
-version: "1.0.62"
+version: "1.0.63"
 slug: home_collector
 description: Sends allowlisted Home Assistant states to theleases.org, and plays, pauses and skips on the Sonos speakers it is told to.
 url: https://theleases.org/
@@ -34,6 +34,9 @@ init: false
 # same states read. No new call.
 # 1.0.54 (R-0320 6.5): the detection job: only the sensors the detections option lists, each one's state and last_changed (never
 # an attribute, a picture or a stream), sent as what was seen, with start and end, to the site's detections route. No new call.
+# 1.0.63 (R-0645 2.4): a new kind, led_controller: Home Assistant's template sensor for one Trim Lights controller (online or
+# offline) with only its agreed attributes (look, brightness, schedule, sections, looks, holidays, watts) as led. Listed by hand in
+# entities; from the same states read. No new call.
 homeassistant_api: true
 map:
   - media:ro
@@ -207,4 +210,4 @@ schema:
       at_door: bool?
   entities:
     - entity: str
-      kind: list(door|sensor|presence|battery|device_online|media|nas|ups|router_client|light|printer|lock|camera|alarm|garage|appliance|smoke|climate|water_heater|frigate|irrigation)
+      kind: list(door|sensor|presence|battery|device_online|media|nas|ups|router_client|light|printer|lock|camera|alarm|garage|appliance|smoke|climate|water_heater|frigate|irrigation|led_controller)

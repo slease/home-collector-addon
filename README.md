@@ -42,7 +42,7 @@ Home Assistant (the store adds a prefix to the slug), so the move is one by hand
 | --- | --- | --- |
 | `push_url` | blank | The site's collector link. Only that site is ever posted to. |
 | `poll_seconds` | 15 | How often Home Assistant is read, 5 to 300. A heartbeat goes every 5 minutes. |
-| `entities` | none | Entities to send, each with a kind: door, sensor, presence, battery, device_online, media, nas, ups, router_client, light, printer, lock, camera, alarm, garage or appliance. The site takes lock, camera, alarm and garage only when its owner allows them. |
+| `entities` | none | Entities to send, each with a kind: door, sensor, presence, battery, device_online, media, nas, ups, router_client, light, printer, lock, camera, alarm, garage or appliance, or led_controller (a light controller's template sensor, sent with its agreed attributes for the Trim Lights page). The site takes lock, camera, alarm and garage only when its owner allows them. |
 | `all_lights` | true | Every `light.*` entity, on or off with its brightness and area. Light groups are skipped. |
 | `all_appliances` | true | Every appliance status entity (washer, dryer, oven and the like), at most 30. |
 | `all_power`, `power_exclude`, `power_estimated`, `power_measured` | true, none | Every power and energy sensor as 5-minute buckets; words that skip a sensor or mark its watts estimated or measured. |
