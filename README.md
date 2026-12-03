@@ -56,6 +56,7 @@ Home Assistant (the store adds a prefix to the slug), so the move is one by hand
 | `poster_player` | blank | A media player for the site's poster screen. |
 | `plex_account_id` | blank | The owner's Plex account id, for music plays and album covers. |
 | `music_library` | true | The Plex music library, daily. Needs `plex_url` and `plex_token`. |
+| `plex_check` | true | Once: lists the Plex Home users and which have a PIN, and rates one unrated movie on the owner's account and clears it again, in the Log only. Needs `plex_url` and `plex_token`. |
 | `wake_up`, `wake_stage`, `wake_active`, `wake_log` | true, blank | A wake-up routine's helpers: its stage (an `input_text`), whether it runs (an `input_boolean`) and when its log line changed (an `input_text`, optional; never its words). Blank stage or active turns it off. |
 
 ## What leaves the house
