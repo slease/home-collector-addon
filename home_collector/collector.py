@@ -40,7 +40,7 @@ FRIGATE_UNITS = ('ms', '%')   # 1.0.46: a frigate reading in any other unit is n
 MAX_ITEMS = 200
 
 
-VERSION = '1.0.65'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
+VERSION = '1.0.66'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
 
 
 def log(msg):
@@ -804,7 +804,7 @@ def bins_line(roles, left):
 # only these leave the house, each checked the way the site checks it (checkLed in src/trim-lights.js), so one bad field is sent as
 # null (or one bad list entry left out) instead of the site refusing the whole push.
 LED_BOOLS = ('on', 'schedule_enabled', 'holidays_enabled')
-LED_NAMES = ('look', 'schedule_look', 'look_override', 'effect')
+LED_NAMES = ('look', 'schedule_look', 'look_override', 'effect', 'running_preset', 'running_playlist', 'palette')   # 1.0.66: what is playing now
 LED_MAX = {'presets': 60, 'sections': 8, 'holidays': 20, 'colors': 5}
 HEX6 = re.compile(r'^#[0-9a-f]{6}$')
 MMDD = re.compile(r'^(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$')
@@ -844,6 +844,10 @@ def led_of(attrs):
     out['brightness_cap'] = int(round(c)) if c is not None else None
     rgb = a.get('rgb')
     out['rgb'] = [int(x) for x in rgb] if isinstance(rgb, (list, tuple)) and len(rgb) == 3 and all(isinstance(x, (int, float)) and not isinstance(x, bool) and 0 <= x <= 255 and x == int(x) for x in rgb) else None
+    src = str(a.get('look_source') or '').strip().lower()
+    out['look_source'] = src if src in ('hand', 'schedule') else None
+    hx = str(a.get('rgb_hex') or '').strip().lower()
+    out['rgb_hex'] = hx if HEX6.match(hx) else None
     t = str(a.get('off_time') or '')[:5]
     out['off_time'] = t if re.match(r'^([01][0-9]|2[0-3]):[0-5][0-9]$', t) else None
     for k in ('watts_estimated', 'watts_measured'):
