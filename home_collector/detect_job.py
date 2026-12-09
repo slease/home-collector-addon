@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The Home collector's detection job (add-on 1.0.54, roadmap R-0320 step 6.5, 11/28/26). collector.py's JOBS entry 'detect'
+"""The Home collector's detection job (add-on 1.0.54, 1.0.67, roadmap R-0320 step 6.5, 11/28/26). collector.py's JOBS entry 'detect'
 calls run() every 5 seconds on the fast path, like the motion job.
 
 Read only. Each call reads Home Assistant's states (the same Supervisor proxy collector.py uses) and looks only at the sensors the
@@ -21,6 +21,10 @@ It posts to theleases.org (src/camera-events.js):
     start  when the sensor turned on (its last_changed), ISO in UTC to the second
     end    when it turned off, or null while it is still on. A sensor that turned on and off between two reads (a doorbell press
            is a few seconds) is seen by its last_changed moving while it reads off: it is sent with start and end both that time.
+  Only a change to on starts a detection (1.0.67, bug b-baa4e17e): a sensor that goes unavailable or unknown and comes back (a
+  doorbell rebooting for a firmware update went off, unavailable, off, and 1.0.66 counted that as a ring) starts nothing, whether
+  it comes back off or on; a detection already open when it went away keeps going. A flap shorter than one read (5 seconds) that
+  is never seen unavailable still reads as a press: the state and last_changed cannot tell the two apart.
   The site takes it only while the owner allows cameras on Site Status, and answers 403 otherwise; a refusal (403, 404, 400) is
   asked again after RETRY_FIRST_S, then twice as long each time, up to RETRY_MAX_S, as the motion job does. Closed detections wait
   in the job's state until the site takes them (at most MAX_QUEUE, the oldest dropped first, and none older than a day). Open ones
@@ -146,22 +150,29 @@ def step(watch, states, prev, first):
         s = by.get(eid)
         st = s.get('state') if s else None
         lc = iso(s.get('last_changed')) if s else None
-        if st not in ('on', 'off') or not lc:   # unavailable or unknown: nothing starts or ends, the memory is kept
+        if st not in ('on', 'off') or not lc:   # unavailable or unknown: nothing starts or ends, the memory is kept, marked gone
             if p:
-                mem[eid] = p
+                mem[eid] = dict(p, gone=True)
                 if p.get('start'):
                     opened.append(event(w, p['start'], None))
             continue
+        gone = bool(p and p.get('gone'))   # 1.0.67: back from unavailable or unknown; that change is not a press or a start
         if st == 'on':
-            start = p.get('start') if p and p.get('start') and p.get('lc') == lc else lc
-            if p and p.get('start') and p['start'] != start:   # it went off and on again between two reads: the old one ended
-                closed.append(event(w, p['start'], max(p['start'], lc)))
+            if gone and p.get('start'):   # on before it went away and on again: the same detection goes on
+                start = p['start']
+            elif gone or (p and p.get('on') and not p.get('start') and p.get('lc') == lc):   # came back on: no start, wait for the next on
+                mem[eid] = {'on': True, 'lc': lc, 'start': None}
+                continue
+            else:
+                start = p.get('start') if p and p.get('start') and p.get('lc') == lc else lc
+                if p and p.get('start') and p['start'] != start:   # it went off and on again between two reads: the old one ended
+                    closed.append(event(w, p['start'], max(p['start'], lc)))
             mem[eid] = {'on': True, 'lc': lc, 'start': start}
             opened.append(event(w, start, None))
         else:
             if p and p.get('start'):
                 closed.append(event(w, p['start'], max(p['start'], lc)))
-            elif p and not first and p.get('lc') and p['lc'] != lc:   # on and off between two reads (a doorbell press)
+            elif p and not first and not gone and not p.get('on') and p.get('lc') and p['lc'] != lc:   # off, on and off between two reads (a press)
                 closed.append(event(w, lc, lc))
             mem[eid] = {'on': False, 'lc': lc}
     return closed, opened, mem
