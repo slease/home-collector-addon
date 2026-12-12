@@ -34,13 +34,16 @@ KINDS = ('door', 'sensor', 'presence', 'battery', 'device_online', 'media', 'nas
          'bins',
          # 1.0.63 (R-0645 2.4): a Trim Lights controller, Home Assistant's template sensor for one WLED controller (online or
          # offline) with the agreed attributes sent as `led` (led_of below); for the site's Trim Lights page
-         'led_controller')
+         'led_controller',
+         # 1.0.68 (R-0320 6.6): Home Assistant's package-on-porch switch (input_boolean.package_on_porch), on, off or unknown and
+         # when it changed, nothing else; the site takes it only while cameras are allowed on Site Status
+         'porch_package')
 NUMERIC = ('sensor', 'battery', 'router_client', 'printer', 'water_heater', 'frigate')
 FRIGATE_UNITS = ('ms', '%')   # 1.0.46: a frigate reading in any other unit is not sent (the site refuses the whole push for one)   # printer: a toner or drum level, percent
 MAX_ITEMS = 200
 
 
-VERSION = '1.0.67'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
+VERSION = '1.0.68'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
 
 
 def log(msg):
@@ -237,6 +240,8 @@ def to_state(kind, state, attrs):
         return {'on': 'on', 'off': 'off'}.get(s, 'unknown'), None
     if kind == 'bins':   # 1.0.57: a cart at the curb or not (a binary sensor's on or off, or a sensor's own words)
         return bin_state(s), None
+    if kind == 'porch_package':   # 1.0.68 (R-0320 6.6): the switch's on or off; unavailable or anything else is unknown
+        return {'on': 'on', 'off': 'off'}.get(s, 'unknown'), None
     if kind == 'climate':   # 1.0.36: what the zone is doing (hvac_action), not its mode; its current temperature as value
         act = str(attrs.get('hvac_action') or '').lower() if isinstance(attrs, dict) else ''
         st = {'heating': 'heating', 'preheating': 'heating', 'defrosting': 'heating', 'cooling': 'cooling', 'idle': 'idle',
@@ -1004,6 +1009,12 @@ def refuses_leds(code, ans):
     return code == 400 and isinstance(ans, dict) and 'led_controller' in str(ans.get('message', ''))
 
 
+def refuses_porch(code, ans):
+    """True when the site answered 400 naming the porch_package kind (1.0.68): a site from before it, or cameras not allowed on
+    Site Status. Pure."""
+    return code == 400 and isinstance(ans, dict) and 'porch_package' in str(ans.get('message', ''))
+
+
 def refuses_bins(code, ans):
     """True when the site answered 400 naming the bins kind (1.0.57): a site from before it. Pure."""
     return code == 400 and isinstance(ans, dict) and 'bins' in str(ans.get('message', ''))
@@ -1274,6 +1285,7 @@ def main():
     all_irrigation = opts.get('all_irrigation', True) is not False   # 1.0.49 (R-0010 3.1): the Rachio entities
     send_irrigation, irrigation_said = True, None   # 1.0.49: irrigation items ride every push unless an older site refused the kind
     blabeled, bins_at, bins_said, send_bins = None, None, None, True   # 1.0.57 (R-0631 3.2): the trash_cart and recycling_cart labels
+    send_porch = True   # 1.0.68 (R-0320 6.6): the package-on-porch switch rides every push unless the site refused it (until restart)
     send_leds = True   # 1.0.63 (R-0645 2.4): light controllers ride every push unless an older site refused the kind (until restart)
     areas, areas_at, areas_for, cut_said = {}, None, (), None
     sibs, picked_said, acut_said = {}, None, None
@@ -1330,6 +1342,8 @@ def main():
             items = items_from_states(states, watch, areas, sibs, time.time(), pmeta, iroles, broles, bchecked)
             if not send_leds:
                 items = [it for it in items if it.get('kind') != 'led_controller']
+            if not send_porch:
+                items = [it for it in items if it.get('kind') != 'porch_package']
             due = beat is None or time.monotonic() - beat >= HEARTBEAT_S
             send = items if due else changed(items, last)
             wl = watch_list(watch, states, opts, power_mod) if due and (watch_at is None or time.monotonic() - watch_at >= WATCH_EVERY_S) else None
@@ -1351,6 +1365,11 @@ def main():
                     log('the site does not take light controllers yet; pushes go without them until the add-on restarts')
                     send_leds = False
                     send = [it for it in send if it.get('kind') != 'led_controller']
+                    code, ans = push(url, payload(send, 'heartbeat' if due else 'change', wl, send_version, send_reported, send_plants, send_irrigation, send_bins))
+                if send_porch and refuses_porch(code, ans):   # a site from before 1.0.68, or cameras not allowed on Site Status
+                    log('the site does not take the package-on-porch switch; pushes go without it until the add-on restarts')
+                    send_porch = False
+                    send = [it for it in send if it.get('kind') != 'porch_package']
                     code, ans = push(url, payload(send, 'heartbeat' if due else 'change', wl, send_version, send_reported, send_plants, send_irrigation, send_bins))
                 if send_reported and refuses_reported(code, ans):   # a site from before 1.0.34 (a rollback): every push would be refused
                     log('the site does not take last_reported yet; pushes go without it until the add-on restarts')

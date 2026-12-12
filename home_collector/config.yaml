@@ -1,5 +1,5 @@
 name: Home collector
-version: "1.0.67"
+version: "1.0.68"
 slug: home_collector
 description: Sends allowlisted Home Assistant states to theleases.org, and plays, pauses and skips on the Sonos speakers it is told to.
 url: https://theleases.org/
@@ -213,5 +213,5 @@ schema:
       at_door: bool?
   entities:
     - entity: str
-      kind: list(door|sensor|presence|battery|device_online|media|nas|ups|router_client|light|printer|lock|camera|alarm|garage|appliance|smoke|climate|water_heater|frigate|irrigation|led_controller)
+      kind: list(door|sensor|presence|battery|device_online|media|nas|ups|router_client|light|printer|lock|camera|alarm|garage|appliance|smoke|climate|water_heater|frigate|irrigation|led_controller|porch_package)
       script: str?
