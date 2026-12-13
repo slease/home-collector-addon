@@ -43,7 +43,7 @@ FRIGATE_UNITS = ('ms', '%')   # 1.0.46: a frigate reading in any other unit is n
 MAX_ITEMS = 200
 
 
-VERSION = '1.0.68'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
+VERSION = '1.0.69'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
 
 
 def log(msg):
@@ -1124,6 +1124,7 @@ JOBS = [
     {'name': 'books', 'module': 'books_job', 'needs': ('push_url', 'bookshelf_url', 'bookshelf_key'), 'every': 300},   # Bookshelf (1.0.41, R-0568 0.2): its books, authors, queue, wanted, calendar and history hourly, read only; the owner's adds every 5 minutes; never a delete
     {'name': 'lidarr', 'module': 'lidarr_job', 'needs': ('push_url', 'lidarr_url', 'lidarr_key'), 'every': 300},   # read only: Lidarr's artists, wanted albums and queue, posted at most hourly by lidarr_job.py itself (1.0.51, R-0479 1.1); every call a GET
     {'name': 'plexcheck', 'module': 'plexcheck_job', 'needs': ('plex_url', 'plex_token'), 'every': 3600},   # once (1.0.62, R-0015 2.2): Plex Home users and PINs from plex.tv, one rate and clear on the owner's own account, to the Log tab only; plex_check: false turns it off
+    {'name': 'rating', 'module': 'rating_job', 'needs': ('push_url', 'plex_url', 'plex_token'), 'every': 60},   # 1.0.69 (R-0015 2.3): each person's stars from the Movie Log to their own Plex rating, one way, through the owner's Plex Home switch (a person's token used once, never kept); plex_ratings: false turns it off
     {'name': 'trim', 'module': 'trim_job', 'needs': ('push_url',), 'every': 5, 'tick': True},   # Trim Lights' controls (1.0.65, R-0645 2.4): the site's command queue every 5 s, only when a led_controller entity has a script; each command checked again, one script.turn_on on that controller's own script, its state read back
     {'name': 'queue', 'module': 'queue_job', 'needs': ('push_url',), 'every': 60},   # read only: the Sonarr and Radarr download queues, a row per title with percent done, posted when it changes (1.0.25, R-0484 3.1); skips an app whose options are blank
 ]
