@@ -10,12 +10,13 @@ whose source_type is router (the ASUSWRT integration's clients), and posts the r
     host  the host_name attribute, the same way, or null
     ip    the ip attribute when it is on the house LAN, the option lan_prefix's /24 (its first three parts; .1 to .254), else
           null (a guest client, IPv6, blank, or lan_prefix blank, 1.0.30): the site refuses the whole post for any other address
-    conn  "wired", "2.4", "5" or "6" when the tracker's attributes say how it is connected, else null
-    home  the tracker's state is home
+    conn  null since 1.0.70: Home Assistant's ASUSWRT trackers carry no connection or band attribute (conn_of)
+    home  the tracker's state is home (connected now)
+    seen  (1.0.70) for a client not connected, the tracker's last_changed: when the router last had it
 At most MAX_CLIENTS, by MAC. The site side is its own route (src/, R-0164); until it is deployed the site answers 404, which is
 logged once an hour and is not an error. The log carries counts only, never a MAC, a name or an address, and so does this job's
 state (/data/jobs/clients.json). The ASUSWRT attribute names are from Home Assistant's docs and memory, not checked against a
-live Home Assistant; conn reads several likely attribute names and stays null when none is there.
+live Home Assistant; conn is null (1.0.70: checked against Home Assistant's source, which has no such attribute).
 
 Python 3 standard library only.
 """
@@ -28,7 +29,6 @@ MAX_CLIENTS = 500
 UA = 'lease-home-collector/clients-1'
 SAY_404_S = 3600
 MAC_RE = re.compile(r'^[0-9A-F]{2}([:-]?)[0-9A-F]{2}(\1[0-9A-F]{2}){4}$')
-CONN_KEYS = ('connection_type', 'connection', 'conn_type', 'interface', 'band', 'connected_via', 'wireless_band')
 
 
 def token():
@@ -93,24 +93,18 @@ def clean_ip(v, prefix=None):
 
 
 def conn_of(a):
-    """How the client is connected, from its tracker's attributes: wired, 2.4, 5, 6, else None. Pure."""
-    for k in CONN_KEYS:
-        v = a.get(k) if isinstance(a, dict) else None
-        if v is None or isinstance(v, bool):
-            continue
-        t = str(v).strip().lower().replace(' ', '')
-        if not t:
-            continue
-        wireless = any(w in t for w in ('wlan', 'wifi', 'wi-fi', 'wireless', 'ghz', '2g', '5g', '6g'))
-        if not wireless and any(w in t for w in ('wired', 'ethernet', 'lan', 'eth', 'cable')):
-            return 'wired'
-        if '2.4' in t or '2g' in t or t in ('2', '24'):
-            return '2.4'
-        if '6g' in t or t == '6' or '6ghz' in t:
-            return '6'
-        if '5g' in t or t == '5' or '5ghz' in t:
-            return '5'
+    """How the client is connected: always None since 1.0.70 (R-0164 6.3). Home Assistant's ASUSWRT trackers carry no connection,
+    band or node attribute (read in its dev-branch source 12/12/26: the entity has only ip, mac and host_name, and the HTTP
+    backend's node is dropped before it reaches the entity), so the guesses this read before never found anything. Pure."""
     return None
+
+
+def seen_of(s):
+    """For a tracker not home: when it last changed (its last_changed, ISO), the router's own last-seen time; else None. Pure."""
+    if str(s.get('state') or '').lower() == 'home':
+        return None
+    v = s.get('last_changed')
+    return v if isinstance(v, str) and re.match(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}', v) and len(v) <= 40 else None
 
 
 def clients(states, prefix=None):
@@ -131,8 +125,12 @@ def clients(states, prefix=None):
         if mac in seen:
             continue
         seen.add(mac)
-        out.append({'mac': mac, 'name': clean(a.get('friendly_name'), 200), 'host': clean(a.get('host_name'), 200),
-                    'ip': clean_ip(a.get('ip'), prefix), 'conn': conn_of(a), 'home': str(s.get('state') or '').lower() == 'home'})
+        c = {'mac': mac, 'name': clean(a.get('friendly_name'), 200), 'host': clean(a.get('host_name'), 200),
+             'ip': clean_ip(a.get('ip'), prefix), 'conn': conn_of(a), 'home': str(s.get('state') or '').lower() == 'home'}
+        seen_at = seen_of(s)
+        if seen_at:
+            c['seen'] = seen_at   # 1.0.70: the router's last-seen time for a client not connected (the site's seen_at)
+        out.append(c)
     out.sort(key=lambda c: c['mac'])
     return out[:MAX_CLIENTS], no_mac, max(0, len(out) - MAX_CLIENTS)
 
