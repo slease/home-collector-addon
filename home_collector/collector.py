@@ -45,7 +45,7 @@ FRIGATE_UNITS = ('ms', '%')   # 1.0.46: a frigate reading in any other unit is n
 MAX_ITEMS = 200
 
 
-VERSION = '1.0.74'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
+VERSION = '1.0.75'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
 
 
 def log(msg):
@@ -1113,6 +1113,7 @@ def push(url, body):
 # http(method, url, headers=None, body=None, timeout=20) -> (status, bytes) is plain urllib; each job decides where it may call.
 STATE_DIR = '/data/jobs'
 JOBS = [
+    {'name': 'readnow', 'module': 'readnow_job', 'needs': ('push_url',), 'every': 300},   # Read Plex now (1.0.75, R-0479 3.1): Lidarr, Radarr and Sonarr imports (GETs only) and the site's open asks, first in the batch so the library, movies and TV jobs after it see them
     {'name': 'movies', 'module': 'movies_job', 'needs': ('radarr_url', 'radarr_key', 'plex_url', 'plex_token'), 'every': 300},   # actions and (1.0.13) TV plays every 5 minutes; movies_job.py sends the library at most hourly itself (R-0378)
     {'name': 'streams', 'module': 'streams_job', 'needs': ('plex_url', 'plex_token'), 'every': 15, 'tick': True},   # read only: what Plex is streaming, sampled every 15 s on the fast path (1.0.27, R-0484 3.6; each minute on the slow thread before), posted on any change and every minute while one plays, else every 5 (R-0407)
     {'name': 'tv', 'module': 'tv_job', 'needs': ('sonarr_url', 'sonarr_key'), 'every': 300},   # read only: Sonarr's shows, first-time imports and calendar, posted at most hourly by tv_job.py itself (R-0412)
@@ -1256,7 +1257,7 @@ def run_jobs(opts, ran, mods, now_mono, state_dir=None, only_tick=False, only_sl
             st = {}
         except ValueError:
             st, note = {}, 'its saved state was not readable, so it started fresh'
-        cfg = dict(opts, state=st, fresh=fresh)
+        cfg = dict(opts, state=st, fresh=fresh, state_dir=d)   # state_dir (1.0.75): where readnow.json is, for the jobs that read Read Plex now's asks
         try:
             new = m.run(cfg, time.time(), http)
             if isinstance(new, dict):

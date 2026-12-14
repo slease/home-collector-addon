@@ -205,8 +205,13 @@ def run(cfg, now, http, clock=time.monotonic, sleep=time.sleep):
         cfg['outcome'] = 'waiting until the site takes the library again'
         return state
     rd = state.get('read') if isinstance(state.get('read'), dict) else None
+    # Read Plex now (1.0.75, R-0479 3.1): an open ask on the site starts a read on this run, past the 15-minute check
+    rn = _readnow()
+    ask = rn.asked(cfg, 'music') if rn else None
+    fresh = bool(ask) and ask != state.get('readnow_id')
+    rn_post = lambda path, b: http('POST', site + path, {'Content-Type': 'application/json', 'User-Agent': UA}, b, 20)[0]
     if rd is None:
-        if now - float(state.get('checked_at') or 0) < CHECK_S:
+        if not fresh and now - float(state.get('checked_at') or 0) < CHECK_S:
             cfg['outcome'] = 'nothing to do; %s' % last_line(state)
             return state
         state['checked_at'] = now
@@ -220,13 +225,21 @@ def run(cfg, now, http, clock=time.monotonic, sleep=time.sleep):
             return state
         sig = ','.join('%s:%s' % (k, ch) for k, _, ch in secs)
         last = float(state.get('done_at') or 0)
-        why = ('first read' if not last else 'starting over' if state.get('restart') else 'daily read' if now - last >= DAILY_S
+        why = ('asked on the site' if fresh else 'first read' if not last else 'starting over' if state.get('restart') else 'daily read' if now - last >= DAILY_S
                else 'Plex changed the library' if sig != state.get('sig') and now - last >= CHANGE_GAP_S else None)
         if not why:
             cfg['outcome'] = 'nothing changed; %s' % last_line(state)
             return state
         rd = {'id': str(int(now)), 'why': why, 'sig': sig, 'sections': [[k, t] for k, t, _ in secs], 'kind': 0, 'sec': 0, 'start': 0, 'part': 0,
               'seen': {k: [] for k, _ in KINDS}}
+        carried = state.pop('restart_ask', None)   # a read the site asked for that had to start over keeps its ask
+        if fresh:
+            rd['ask'] = ask
+            state['readnow_id'] = ask
+            if rn:
+                rn.report(rn_post, 'music', ask, 'started')
+        elif isinstance(carried, str):
+            rd['ask'] = carried
         state.pop('restart', None)
         say('reading the music library (%s: %s)' % (why, ', '.join(t for _, t in rd['sections'])))
     t0, pages, posted = clock(), 0, 0
@@ -267,6 +280,9 @@ def run(cfg, now, http, clock=time.monotonic, sleep=time.sleep):
             if final:
                 state.pop('read', None)
                 state.update(done_at=now, sig=rd['sig'], counts=body['totals'], removed=ans.get('removed') if isinstance(ans.get('removed'), dict) else {})
+                if rd.get('ask') and rn:
+                    rn.report(rn_post, 'music', rd['ask'], 'finished')
+                state.pop('restart_ask', None)
                 rm = state['removed']
                 gone = ', '.join('%d %s' % (int(rm.get(k) or 0), k) for k, _ in KINDS if int(rm.get(k) or 0))
                 cfg['outcome'] = 'read done (%s): %s%s' % (rd['why'], ', '.join('%d %s' % (body['totals'][k], k) for k, _ in KINDS), '; removed ' + gone if gone else '')
@@ -279,6 +295,8 @@ def run(cfg, now, http, clock=time.monotonic, sleep=time.sleep):
                 rd['start'] += len(meta)
             continue
         msg = str(ans.get('message', ''))[:200]
+        if rd.get('ask'):
+            state['restart_ask'] = rd['ask']
         if status == 409:   # out of order or rows missing on the site: start over (a new read id) next run
             state.pop('read', None)
             state['checked_at'], state['restart'] = 0, True
@@ -296,6 +314,19 @@ def run(cfg, now, http, clock=time.monotonic, sleep=time.sleep):
     state['read'] = rd
     cfg['outcome'] = 'reading: %d rows sent this run, part %d next (%s, %s)' % (posted, rd['part'], KINDS[rd['kind']][0], rd['sections'][rd['sec']][1])
     return state
+
+
+def _readnow():
+    """readnow_job.py beside this file (Read Plex now, 1.0.75, R-0479 3.1), loaded by its path; None when it cannot load."""
+    try:
+        import importlib.util
+        import os
+        spec = importlib.util.spec_from_file_location('readnow_job', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'readnow_job.py'))
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        return m
+    except Exception:
+        return None
 
 
 def last_line(state):

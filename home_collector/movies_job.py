@@ -801,6 +801,19 @@ def movie_plays_pass(plays, state, post):
     return lines + ['movies: %d movie plays sent, site answered %d' % (sent, status)]
 
 
+def _readnow():
+    """readnow_job.py beside this file (Read Plex now, 1.0.75, R-0479 3.1), loaded by its path; None when it cannot load."""
+    try:
+        import importlib.util
+        import os
+        spec = importlib.util.spec_from_file_location('readnow_job', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'readnow_job.py'))
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        return m
+    except Exception:
+        return None
+
+
 def site_message(body):
     """The site's short reason from a refusal ({ ok: false, message }), plain and cut to 120 characters, else ''. Pure."""
     try:
@@ -853,6 +866,16 @@ def _pass(cfg, now, http, state):
                 body['profile'] = radarr.used_profile
             status, _ = post('/movies/done', body)
             lines.append('movies: %d actions done, %d ok, site answered %d' % (len(results), sum(1 for r in results if r['ok']), status))
+    # Read Plex now (1.0.75, R-0479 3.1): an open ask on the site reads the library on this run instead of within the hour
+    rn = _readnow()
+    ask = rn.asked(cfg, 'movies') if rn else None
+    fresh = bool(ask) and ask != state.get('readnow_id')
+    rn_post = lambda path, b: http.request('POST', site + path, {'Content-Type': 'application/json'}, b)[0]
+    if fresh:
+        state['movies_library_at'] = 0
+        state['readnow_id'] = ask
+        rn.report(rn_post, 'movies', ask, 'started')
+        lines.append('movies: reading the library now, asked on the site')
     if _due(state, 'movies_library_at', LIBRARY_EVERY_S, now):
         rows = library_rows(radarr.get('/api/v3/movie'))
         seen, recent, why, mplays = [], [], [], []
@@ -895,6 +918,8 @@ def _pass(cfg, now, http, state):
             body = {k: v for k, v in body.items() if k not in ('partial', 'upgrades')}
             body['movies'], full = rows, True
             status, ans = post('/movies/library', body)
+        if fresh and status == 200:
+            rn.report(rn_post, 'movies', ask, 'finished')
         if status == 200:
             state['movies_hashes'] = hashes
             if full:

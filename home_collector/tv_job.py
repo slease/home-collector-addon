@@ -272,9 +272,17 @@ def _pass(cfg, now, http, state):
         return ['tv: no site link in the options']
     if not (base and key):
         return ['tv: Sonarr not set in the options']
-    if now - float(state.get('tv_at') or 0) < EVERY_S:
+    # Read Plex now (1.0.75, R-0479 3.1): an open ask on the site reads Sonarr on this run instead of within the hour
+    rn = _readnow()
+    ask = rn.asked(cfg, 'tv') if rn else None
+    fresh = bool(ask) and ask != state.get('readnow_id')
+    rn_post = lambda path, b: http.request('POST', site + path, {'Content-Type': 'application/json'}, b)[0]
+    if not fresh and now - float(state.get('tv_at') or 0) < EVERY_S:
         return []
     state['tv_at'] = now   # stamped before the work, so a failing run also waits
+    if fresh:
+        state['readnow_id'] = ask
+        rn.report(rn_post, 'tv', ask, 'started')
     hdr = {'X-Api-Key': key}
     get = lambda path: _json(*http.request('GET', base + path, hdr, None))
     series = get('/api/v3/series')
@@ -320,6 +328,8 @@ def _pass(cfg, now, http, state):
         status, bare = post(body), True
         if status == 200:
             lines.append('tv: the site does not take seasons yet; sent show totals only')
+    if fresh and status == 200:
+        rn.report(rn_post, 'tv', ask, 'finished')
     if status == 200 and not bare:   # a post without seasons keeps no hashes, so the next hour sends the whole list again
         state['series_hashes'] = hashes
         if full:
@@ -330,6 +340,19 @@ def _pass(cfg, now, http, state):
                  ('%d shows' % len(rows)) if full else ('%d of %d shows changed' % (len(body['series']), len(rows))),
                  len(body['new']) if 'new' in body else 'no', len(body['soon']) if 'soon' in body else 'no', status))
     return lines
+
+
+def _readnow():
+    """readnow_job.py beside this file (Read Plex now, 1.0.75, R-0479 3.1), loaded by its path; None when it cannot load."""
+    try:
+        import importlib.util
+        import os
+        spec = importlib.util.spec_from_file_location('readnow_job', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'readnow_job.py'))
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        return m
+    except Exception:
+        return None
 
 
 FULL_EVERY_S = 24 * 3600
