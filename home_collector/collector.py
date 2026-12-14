@@ -43,7 +43,7 @@ FRIGATE_UNITS = ('ms', '%')   # 1.0.46: a frigate reading in any other unit is n
 MAX_ITEMS = 200
 
 
-VERSION = '1.0.70'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
+VERSION = '1.0.72'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
 
 
 def log(msg):
@@ -851,6 +851,8 @@ def led_of(attrs):
     out['rgb'] = [int(x) for x in rgb] if isinstance(rgb, (list, tuple)) and len(rgb) == 3 and all(isinstance(x, (int, float)) and not isinstance(x, bool) and 0 <= x <= 255 and x == int(x) for x in rgb) else None
     src = str(a.get('look_source') or '').strip().lower()
     out['look_source'] = src if src in ('hand', 'schedule') else None
+    sp = led_num(a.get('speed'), 0, 255)   # 1.0.72 (R-0645 2.6): the effect's speed as WLED keeps it, for the pace of Today's drawing
+    out['speed'] = int(sp) if sp is not None and sp == int(sp) else None
     hx = str(a.get('rgb_hex') or '').strip().lower()
     out['rgb_hex'] = hx if HEX6.match(hx) else None
     t = str(a.get('off_time') or '')[:5]
