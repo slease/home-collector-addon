@@ -23,7 +23,11 @@ began playing, each gap at most PLAY_GAP_MAX_S, so a stream's played seconds com
                      distinct failure, not one a minute.
     server           (1.0.61, R-0648 1.3) the version Plex Media Server says it runs, read from Plex's own /identity about once an
                      hour (IDENTITY_EVERY_S), such as 1.41.3.9314-a0bfb8370, for the site's Plex version line; nothing else from it
-NEVER sent: an IP or server address, a token, the player's machine identifier or its own name, a file path.
+    art              (1.0.74, bug b-4da65df0 part 5) the sha256 of Plex's own picture for the stream (art_path: an episode's
+                     show poster, a movie's poster, live TV's guide image or channel logo), read here through Plex's photo
+                     transcoder at ART_W by ART_H. When the site answers need: [sha256], the bytes go once to
+                     POST <site>/plex/streams/img/<sha256> (src/plex-art.js); one picture read and one sent a run at most.
+NEVER sent: an IP or server address, a token, the player's machine identifier or its own name, a file path, a Plex picture path.
 A session is posted while it plays and once more after it stops (active false), then forgotten here.
 From 1.0.12 a post with no session and no failed sample is skipped when the last good post had no session either, but one still
 goes at least every QUIET_EVERY_S (an hour); a failed sample always posts, so "Plex did not answer" shows as before.
@@ -32,9 +36,11 @@ Per-person play data is the owner's alone on the site, and never goes to an emai
 Python 3 standard library only. Plex's sessions shape (MediaContainer.Metadata[] with User, Player, Session, Media,
 TranscodeSession) is from memory of its API, NOT checked against a live server; every field is read as optional.
 """
+import hashlib
 import json
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 
 POST_EVERY_S = 5 * 60
@@ -44,6 +50,15 @@ PLAY_GAP_MAX_S = 180   # 1.0.16: samples are a minute apart; a longer gap (Plex 
 MAX_SESSIONS = 60
 UA = 'lease-home-collector/streams-1'
 IDENTITY_EVERY_S = 60 * 60   # 1.0.61: Plex's version, read about once an hour
+# 1.0.74 (bug b-4da65df0 part 5, b-910431d4): Plex's own picture for each stream, read on the house network, sent by its sha256 only
+ART_W, ART_H = 300, 450      # a 2:3 poster, fitted inside and never upscaled by Plex's photo transcoder
+ART_CAP = 200 * 1024         # the site refuses a bigger picture (ART_LIMITS.img in src/plex-art.js)
+ART_KEEP = 40                # pictures remembered here by their Plex path
+ART_RETRY_S = 6 * 60 * 60    # a path Plex had no usable picture for is asked again after this
+ART_PATH_RE = re.compile(r'^/library/metadata/[0-9]{1,12}/(thumb|art)(/[0-9]{1,12})?$')
+ART_EPG_RE = re.compile(r'^https://[a-z0-9-]+(\.[a-z0-9-]+)*\.plex\.tv/[A-Za-z0-9/._~%-]{1,300}$')   # live TV's guide images
+ART_ID_RE = re.compile(r'^[0-9a-f]{64}$')
+ART_BYTES = {}               # sha256 -> the JPEG, in memory only until the site asks for it; lost on a restart, read again then
 PMS_RE = re.compile(r'^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,6}-[0-9a-f]{6,12}$')
 TEXT_OK = set('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 ._+()-')
 
@@ -125,6 +140,107 @@ def _decision(v):
     return 'transcode' if t == 'transcode' else 'copy' if t == 'copy' else 'directplay' if t in ('directplay', '') else None
 
 
+def art_path(m):
+    """The picture Plex has for one session, as Plex's own path, or None (1.0.74). An episode: its show's poster (grandparentThumb);
+    a movie: its poster (thumb); live TV (live set): the guide image (grandparentThumb, then thumb), else the channel's logo
+    (channelThumb). Only a /library/metadata/<id>/thumb path or an https image on plex.tv's guide hosts counts; the path is read
+    through Plex's photo transcoder here and never leaves the house. Live TV's field names are from memory of Plex's API, NOT
+    checked against a live server. Pure."""
+    if not isinstance(m, dict):
+        return None
+    live = m.get('live') in (1, '1', True)
+    if live:
+        order = ('grandparentThumb', 'thumb', 'channelThumb')
+    elif m.get('type') == 'episode':
+        order = ('grandparentThumb', 'parentThumb')
+    elif m.get('type') == 'movie':
+        order = ('thumb',)
+    else:
+        return None
+    for f in order:
+        v = m.get(f)
+        if isinstance(v, str) and (ART_PATH_RE.match(v) or (ART_EPG_RE.match(v) and '..' not in v)):
+            return v
+    return None
+
+
+def art_url(base, path):
+    """Plex's photo transcoder for one picture, fitted inside ART_W by ART_H and never upscaled. No token in it. Pure."""
+    q = urllib.parse.urlencode([('width', ART_W), ('height', ART_H), ('minSize', 0), ('upscale', 0), ('url', path)])
+    return base + '/photo/:/transcode?' + q
+
+
+def fetch_art(http, base, tok, path):
+    """('ok', bytes) for a JPEG at most ART_CAP; ('none', why) when Plex gave no usable picture or did not answer."""
+    try:
+        status, data = http('GET', art_url(base, path), {'X-Plex-Token': tok, 'Accept': 'image/jpeg', 'User-Agent': UA}, None, FAST_TIMEOUT_S)
+    except (OSError, ValueError) as e:
+        return 'none', type(e).__name__[:40]
+    if status != 200:
+        return 'none', 'HTTP %d' % status
+    data = bytes(data or b'')
+    if data[:3] != b'\xff\xd8\xff':
+        return 'none', 'not a JPEG'
+    if len(data) > ART_CAP:
+        return 'none', 'too large'
+    return 'ok', data
+
+
+def resolve_art(state, base, tok, http, now):
+    """Give each open stream its picture's sha256 as cur['art'] (1.0.74). A path already read reuses its id; one new picture is read a
+    run at most (the job runs on the fast path), and a path with no usable picture waits ART_RETRY_S. Keeps the ART_KEEP newest paths
+    and only their bytes. Returns how many pictures it read."""
+    cache = state.setdefault('art', {})
+    read = 0
+    for cur in (state.get('open') or {}).values():
+        p = cur.get('art_path')
+        if not p or not cur.get('active'):
+            continue
+        e = cache.get(p)
+        if isinstance(e, dict) and isinstance(e.get('id'), str) and ART_ID_RE.match(e['id']):
+            cur['art'], e['at'] = e['id'], int(now)
+            continue
+        if isinstance(e, dict) and now - float(e.get('none') or 0) < ART_RETRY_S:
+            continue
+        if read >= 1:
+            continue
+        read += 1
+        got, v = fetch_art(http, base, tok, p)
+        if got == 'ok':
+            aid = hashlib.sha256(v).hexdigest()
+            ART_BYTES[aid] = v
+            cache[p] = {'id': aid, 'at': int(now)}
+            cur['art'] = aid
+        else:
+            cache[p] = {'none': int(now), 'at': int(now)}
+    for k in sorted(cache, key=lambda k: -float((cache[k] or {}).get('at') or 0))[ART_KEEP:]:
+        cache.pop(k, None)
+    keep = set(e.get('id') for e in cache.values() if isinstance(e, dict))
+    for aid in list(ART_BYTES):
+        if aid not in keep:
+            ART_BYTES.pop(aid, None)
+    return read
+
+
+def send_art(state, site, hdr, need, http):
+    """Send the one picture the site asked for first (1.0.74): its bytes to /plex/streams/img/<sha256>. A picture no longer held here
+    (the add-on restarted) is forgotten, so the next run reads it again. Returns the site's answer, or None when nothing went."""
+    ids = [x for x in (need or []) if isinstance(x, str) and ART_ID_RE.match(x)]
+    for aid in ids:
+        if aid not in ART_BYTES:
+            cache = state.get('art') or {}
+            for k in [k for k, e in cache.items() if isinstance(e, dict) and e.get('id') == aid]:
+                cache.pop(k, None)
+    for aid in ids:
+        if aid in ART_BYTES:
+            try:
+                status, _ = http('POST', site + '/plex/streams/img/' + aid, dict(hdr, **{'Content-Type': 'image/jpeg'}), ART_BYTES[aid], FAST_TIMEOUT_S)
+            except (OSError, ValueError):
+                status = 0
+            return status
+    return None
+
+
 def one(m):
     """One Plex session to the fields the site keeps (no address, token, machine identifier or player name). Pure."""
     if not isinstance(m, dict):
@@ -159,7 +275,9 @@ def one(m):
             'source_kbps': _int(media.get('bitrate'), 0, 1000000), 'kbps': _int(sess.get('bandwidth'), 0, 1000000),
             'state': state, 'progress': min(100, int(off * 100 / dur)) if dur and off is not None else None,
             # 1.0.40 (R-0484 4.3): seconds left in the item, from Plex's own duration and offset, so Watch shows time left
-            'left_s': max(0, (dur - off) // 1000) if dur and off is not None and off <= dur else None}
+            'left_s': max(0, (dur - off) // 1000) if dur and off is not None and off <= dur else None,
+            # 1.0.74: where Plex keeps the stream's picture; read here, never sent (only the picture's sha256 goes, as art)
+            'art_path': art_path(m)}
 
 
 def signature(state):
@@ -188,7 +306,7 @@ def fold(state, sample, now):
             # 1.0.16 (11/2/26): the time from the last sample to this one counts as played only if it began playing
             cur['playing_s'] = int(cur.get('playing_s') or 0) + max(0, min(int(now) - int(cur['last']), PLAY_GAP_MAX_S))
         seen.add(k)
-        for f in ('account', 'user', 'kind', 'title', 'product', 'platform', 'local', 'decision', 'video', 'audio', 'source_res', 'stream_res', 'source_kbps', 'state', 'progress', 'left_s'):
+        for f in ('account', 'user', 'kind', 'title', 'product', 'platform', 'local', 'decision', 'video', 'audio', 'source_res', 'stream_res', 'source_kbps', 'state', 'progress', 'left_s', 'art_path'):
             if r.get(f) is not None or f not in cur:
                 cur[f] = r.get(f)
         if r.get('kbps') is not None:
@@ -211,6 +329,8 @@ def payload(state):
                     'source_kbps': cur.get('source_kbps'), 'peak_kbps': cur.get('peak_kbps'), 'transcoded': bool(cur.get('transcoded')),
                     'state': cur.get('state'), 'progress': cur.get('progress'), 'left_s': cur.get('left_s'), 'first': cur['first'], 'last': cur.get('last', cur['first']),
                     'active': bool(cur.get('active')), 'playing_s': int(cur.get('playing_s') or 0)})
+        if isinstance(cur.get('art'), str) and ART_ID_RE.match(cur['art']):   # 1.0.74: the picture's sha256, never its path
+            out[-1]['art'] = cur['art']
     body = {'v': 1, 'sessions': out[:MAX_SESSIONS * 2], 'samples': int(state.get('samples') or 0), 'failed': int(state.get('failed') or 0)}
     if body['failed'] and state.get('fail_reason'):
         body['fail_reason'] = state['fail_reason']
@@ -276,6 +396,8 @@ def run(cfg, now, http=None):
             state['server'] = v
     before = signature(state)
     fold(state, [r for r in (one(x) for x in rows) if r] if isinstance(rows, list) else None, now)
+    if not reason:
+        resolve_art(state, base, tok, http, now)   # 1.0.74: one new picture a run at most
     since = now - float(state.get('posted_at') or 0)
     live = not reason and any(v.get('active') for v in (state.get('open') or {}).values())   # Plex not answering: the old pace
     changed = signature(state) != before and not reason
@@ -289,15 +411,19 @@ def run(cfg, now, http=None):
         state['posted_at'] = now
         body = payload(state)
         try:
-            status, _ = http('POST', site + '/plex/streams', dict(hdr, **{'Content-Type': 'application/json'}), json.dumps(body).encode('utf-8'), FAST_TIMEOUT_S)
+            status, answer = http('POST', site + '/plex/streams', dict(hdr, **{'Content-Type': 'application/json'}), json.dumps(body).encode('utf-8'), FAST_TIMEOUT_S)
         except (OSError, ValueError):
-            status = 0
+            status, answer = 0, None
         if status == 200:   # sent: stopped sessions are forgotten, the counts start again
             state['last_count'], state['sent_at'] = len(body['sessions']), now
             state['open'] = {k: v for k, v in (state.get('open') or {}).items() if v.get('active')}
             state['closed'], state['samples'], state['failed'] = [], 0, 0
             if not reason:
                 state.pop('fail_reason', None)
+            got = _json(status, answer)
+            sent = send_art(state, site, hdr, got.get('need') if isinstance(got, dict) else None, http)   # 1.0.74
+            if sent is not None and sent != 200:
+                lines.append('streams: a picture was sent, site answered %d' % sent)
         if status != 200 or since >= POST_EVERY_S:   # 1.0.27: a post a minute while something plays; the log keeps its old pace
             lines.append('streams: %d sessions sent, site answered %d' % (len(body['sessions']), status))
     state['log'] = lines
