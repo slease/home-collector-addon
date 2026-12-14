@@ -35,6 +35,8 @@ KINDS = ('door', 'sensor', 'presence', 'battery', 'device_online', 'media', 'nas
          # 1.0.63 (R-0645 2.4): a Trim Lights controller, Home Assistant's template sensor for one WLED controller (online or
          # offline) with the agreed attributes sent as `led` (led_of below); for the site's Trim Lights page
          'led_controller',
+         # 1.0.73 (R-0633 2.5): the growlight job (growlight_job.py): the Plants page's On/Off switch for each grow light, through the
+         # site's device queue (device plants), checked against the job's own allowlist of plant-labelled lights; never any other switch.
          # 1.0.68 (R-0320 6.6): Home Assistant's package-on-porch switch (input_boolean.package_on_porch), on, off or unknown and
          # when it changed, nothing else; the site takes it only while cameras are allowed on Site Status
          'porch_package')
@@ -43,7 +45,7 @@ FRIGATE_UNITS = ('ms', '%')   # 1.0.46: a frigate reading in any other unit is n
 MAX_ITEMS = 200
 
 
-VERSION = '1.0.72'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
+VERSION = '1.0.73'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
 
 
 def log(msg):
@@ -1128,6 +1130,7 @@ JOBS = [
     {'name': 'plexcheck', 'module': 'plexcheck_job', 'needs': ('plex_url', 'plex_token'), 'every': 3600},   # once (1.0.62, R-0015 2.2): Plex Home users and PINs from plex.tv, one rate and clear on the owner's own account, to the Log tab only; plex_check: false turns it off
     {'name': 'rating', 'module': 'rating_job', 'needs': ('push_url', 'plex_url', 'plex_token'), 'every': 60},   # 1.0.69 (R-0015 2.3): each person's stars from the Movie Log to their own Plex rating, one way, through the owner's Plex Home switch (a person's token used once, never kept); plex_ratings: false turns it off
     {'name': 'trim', 'module': 'trim_job', 'needs': ('push_url',), 'every': 5, 'tick': True},   # Trim Lights' controls (1.0.65, R-0645 2.4): the site's command queue every 5 s, only when a led_controller entity has a script; each command checked again, one script.turn_on on that controller's own script, its state read back
+    {'name': 'growlight', 'module': 'growlight_job', 'needs': ('push_url',), 'every': 5, 'tick': True},   # the Plants page's grow-light switch (1.0.73, R-0633 2.5): the site's command queue (device plants) every 5 s, only when the plant labels found a grow light; each command checked against this job's own allowlist of plant lights, one switch or light turn_on or turn_off, its state read back
     {'name': 'queue', 'module': 'queue_job', 'needs': ('push_url',), 'every': 60},   # read only: the Sonarr and Radarr download queues, a row per title with percent done, posted when it changes (1.0.25, R-0484 3.1); skips an app whose options are blank
 ]
 # Every job's run ends in one outcome line (1.0.20, R-0451 1.3): "job <name>: ok ..." with the counts the job put in
