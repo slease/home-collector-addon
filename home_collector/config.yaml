@@ -1,5 +1,5 @@
 name: Home collector
-version: "1.0.75"
+version: "1.0.76"
 slug: home_collector
 description: Sends allowlisted Home Assistant states to theleases.org, and plays, pauses and skips on the Sonos speakers it is told to.
 url: https://theleases.org/
@@ -40,6 +40,9 @@ init: false
 # 1.0.65 (R-0645 2.4, PR 2): the Trim Lights controls. A led_controller entry may name a script (script: script.trim_lights_garage);
 # every 5 seconds the add-on asks the site's command queue, checks each command again, and calls script.turn_on on that
 # controller's own listed script with { action, value, section } and nothing else; then reads the controller's sensor back.
+# 1.0.76 (R-0645 2.10, bug b-d9669dfb): a led_controller entry may name its WLED address (wled: its http address on the house network) or its light
+# (light: light.roofline_lights, whose Home Assistant device gives the address); the add-on reads the controller's looks (GET
+# only, hourly) to fill their colors and effect. Bug b-ce837a13: the all_lights filler gives way so carts and plants always fit.
 homeassistant_api: true
 map:
   - media:ro
@@ -217,3 +220,5 @@ schema:
     - entity: str
       kind: list(door|sensor|presence|battery|device_online|media|nas|ups|router_client|light|printer|lock|camera|alarm|garage|appliance|smoke|climate|water_heater|frigate|irrigation|led_controller|porch_package)
       script: str?
+      wled: str?
+      light: str?

@@ -45,7 +45,7 @@ FRIGATE_UNITS = ('ms', '%')   # 1.0.46: a frigate reading in any other unit is n
 MAX_ITEMS = 200
 
 
-VERSION = '1.0.75'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
+VERSION = '1.0.76'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
 
 
 def log(msg):
@@ -892,6 +892,220 @@ def led_of(attrs):
     return out
 
 
+
+# 1.0.76 (R-0645 step 2.10, bug b-d9669dfb): the looks' real colors. Home Assistant's controller sensor lists every look with no
+# colors and no effect, so Today's drawing fell back to the one rgb (amber) while a multicolor look played. The add-on reads the WLED
+# controller itself on the house network (GET only, short timeout, size cap, hourly, the last good read kept on a failure) and fills
+# only what the sensor left empty. Its address: the led_controller entry's wled option, else Home Assistant's own configuration_url
+# for the entry's light (or its own entity), by template. Only http to a private IPv4 address, no name, path, query or
+# credentials; the address never leaves the house.
+WLED_EVERY_S = 3600
+WLED_TIMEOUT_S = 3
+WLED_CAP = 256 * 1024
+WLED_PALX_PAGES = 10
+WLED_URL = re.compile(r'^http://((?:10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])|192\.168)\.\d{1,3}\.\d{1,3})(?::(\d{1,5}))?/?$')
+_wled = {}   # {base: {'at': monotonic, 'looks': {name lower: {'colors', 'effect'}}}}
+
+
+def wled_base(v):
+    """The controller's base address if it is http to a private IPv4 address with no path, query or credentials, else None. Pure."""
+    v = str(v or '').strip().lower()
+    m = WLED_URL.match(v)
+    if not m:
+        return None
+    if not all(0 <= int(x) <= 255 for x in m.group(1).split('.')):
+        return None
+    if m.group(2) and not 0 < int(m.group(2)) < 65536:
+        return None
+    return 'http://' + m.group(1) + (':' + m.group(2) if m.group(2) else '')
+
+
+def wled_get(url):
+    """One GET on the house network: JSON, or None on any failure, a non-200 or an answer over WLED_CAP."""
+    try:
+        req = urllib.request.Request(url, method='GET', headers={'User-Agent': 'lease-home-collector/wled-1'})
+        with urllib.request.urlopen(req, timeout=WLED_TIMEOUT_S) as r:
+            if r.status != 200:
+                return None
+            raw = r.read(WLED_CAP + 1)
+        return None if len(raw) > WLED_CAP else json.loads(raw.decode('utf-8'))
+    except Exception:
+        return None
+
+
+def _hexes(cols, most):
+    """[r, g, b(, w)] triples to distinct #rrggbb, black dropped, at most `most`. Pure."""
+    out = []
+    for c in cols if isinstance(cols, list) else []:
+        if isinstance(c, (list, tuple)) and len(c) >= 3 and all(isinstance(x, int) and not isinstance(x, bool) and 0 <= x <= 255 for x in c[:3]):
+            h = '#%02x%02x%02x' % tuple(c[:3])
+            if h != '#000000' and h not in out:
+                out.append(h)
+    return out[:most]
+
+
+def _seg(p):
+    seg = p.get('seg') if isinstance(p, dict) else None
+    if isinstance(seg, dict):
+        return seg
+    return next((x for x in seg if isinstance(x, dict)), {}) if isinstance(seg, list) else {}
+
+
+def _own_palette(name):
+    """WLED's palettes that draw the segment's own color slots: Default and the '* Color...' ones (not '* Random Cycle'). Pure."""
+    n = str(name or '').strip().lower()
+    return n in ('', 'default') or (n.startswith('*') and 'random' not in n)
+
+
+def wled_looks(presets, effects, palettes, palx):
+    """{look name lower: {'colors': [#rrggbb up to 5], 'effect': name or None}} from WLED's /presets.json, /json/effects, /json/palettes
+    and palette stops {palette id: [[pos, r, g, b], ...]}. A look on a color-slot palette takes its own colors (up to 3); any other
+    palette its stops' distinct colors (up to 5); a playlist the union of its looks' colors in order (up to 5) and its first look's
+    effect. Pure."""
+    effects = effects if isinstance(effects, list) else []
+    palettes = palettes if isinstance(palettes, list) else []
+    by_id, out = {}, {}
+    for k, p in (presets.items() if isinstance(presets, dict) else []):
+        if not isinstance(p, dict) or not str(k).isdigit():
+            continue
+        by_id[int(k)] = p
+    def plain(p):
+        sg = _seg(p)
+        fx, pal = sg.get('fx'), sg.get('pal')
+        eff = led_name(effects[fx]) if isinstance(fx, int) and not isinstance(fx, bool) and 0 <= fx < len(effects) else None
+        pname = palettes[pal] if isinstance(pal, int) and not isinstance(pal, bool) and 0 <= pal < len(palettes) else ''
+        cols = _hexes(sg.get('col'), 3) if _own_palette(pname) else _hexes([x[1:4] for x in (palx or {}).get(pal, []) if isinstance(x, list) and len(x) >= 4], LED_MAX['colors'])
+        return {'colors': cols, 'effect': eff}
+    for i, p in sorted(by_id.items()):
+        n = led_name(p.get('n'))
+        if not n:
+            continue
+        pl = p.get('playlist')
+        if isinstance(pl, dict) and isinstance(pl.get('ps'), list):
+            cols, eff = [], None
+            for j in pl['ps'][:50]:
+                q = by_id.get(j) if isinstance(j, int) and not isinstance(j, bool) else None
+                if not q or isinstance(q.get('playlist'), dict):
+                    continue
+                look = plain(q)
+                eff = eff or look['effect']
+                cols += [c for c in look['colors'] if c not in cols]
+            out[n.lower()] = {'colors': cols[:LED_MAX['colors']], 'effect': eff}
+        else:
+            out[n.lower()] = plain(p)
+    return out
+
+
+def wled_palx_ids(presets, palettes):
+    """The palette ids the looks use that are not color-slot palettes: only these need stops. Pure."""
+    palettes = palettes if isinstance(palettes, list) else []
+    ids = set()
+    for p in (presets.values() if isinstance(presets, dict) else []):
+        pal = _seg(p).get('pal') if isinstance(p, dict) else None
+        if isinstance(pal, int) and not isinstance(pal, bool) and 0 <= pal < len(palettes) and not _own_palette(palettes[pal]):
+            ids.add(pal)
+    return ids
+
+
+def wled_read(base, get=wled_get):
+    """The controller's looks, read now (GET only), or None when any of the three lists cannot be read."""
+    presets, effects, palettes = get(base + '/presets.json'), get(base + '/json/effects'), get(base + '/json/palettes')
+    if not isinstance(presets, dict) or not isinstance(effects, list) or not isinstance(palettes, list):
+        return None
+    want, stops = wled_palx_ids(presets, palettes), {}
+    page = 0
+    while want - set(stops) and page < WLED_PALX_PAGES:
+        got = get(base + '/json/palx?page=%d' % page)
+        if not isinstance(got, dict):
+            break
+        for k, v in (got.get('p') or {}).items() if isinstance(got.get('p'), dict) else []:
+            if str(k).isdigit() and int(k) in want and isinstance(v, list):
+                stops[int(k)] = v
+        m = got.get('m')
+        page += 1
+        if isinstance(m, int) and page > m:
+            break
+    return wled_looks(presets, effects, palettes, stops)
+
+
+def wled_looks_for(base, now, get=wled_get):
+    """The cached looks for a controller, read again at most hourly; a failed read keeps the last good one (or {} before any)."""
+    c = _wled.get(base)
+    if c is None or now - c['at'] >= WLED_EVERY_S:
+        looks = wled_read(base, get)
+        if looks is not None:
+            c = {'at': now, 'looks': looks}
+        else:
+            c = {'at': now, 'looks': (c or {}).get('looks', {})}   # try again in an hour, keep the last good
+        _wled[base] = c
+    return c['looks']
+
+
+def led_fill(led, looks):
+    """The led object with each look's empty colors and effect filled from the controller's own looks, matched by name. What Home
+    Assistant already sends is kept. Every value goes through the same checks as led_of. Pure."""
+    if not isinstance(led, dict) or not looks:
+        return led
+    out = dict(led)
+    ps = []
+    for p in led.get('presets') or []:
+        w = looks.get(str(p.get('name') or '').lower()) or {}
+        q = dict(p)
+        if not q.get('colors'):
+            q['colors'] = [c for c in (w.get('colors') or []) if isinstance(c, str) and HEX6.match(c)][:LED_MAX['colors']]
+        if not q.get('effect'):
+            q['effect'] = led_name(w.get('effect'))
+        ps.append(q)
+    out['presets'] = ps
+    return out
+
+
+def wled_host_template(ids):
+    """One template: each entity's device configuration_url, as a JSON list (ids are checked entity ids). Pure."""
+    return '{{ [' + ', '.join("(device_attr(device_id('%s'), 'configuration_url') if device_id('%s') else none)" % (i, i) for i in ids if re.match(r'^[a-z_]+\.[a-z0-9_]+$', i)) + '] | tojson }}'
+
+
+def wled_hosts(tok, entries):
+    """{controller entity: base address} for each led_controller entry: its wled option when set and valid, else Home Assistant's
+    configuration_url for its light option (or the entry itself), checked the same way. One template call; {} on a failure."""
+    out, ask = {}, []
+    for e in entries:
+        ent = e.get('entity')
+        if e.get('wled'):
+            b = wled_base(e.get('wled'))
+            if b:
+                out[ent] = b
+            continue
+        src = e.get('light') if isinstance(e.get('light'), str) and re.match(r'^light\.[a-z0-9_]+$', e.get('light')) else ent
+        ask.append((ent, src))
+    if ask:
+        body = json.dumps({'template': wled_host_template([s for _, s in ask])}).encode('utf-8')
+        req = urllib.request.Request(CORE + '/template', data=body, method='POST', headers={'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json'})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                got = json.loads(r.read().decode('utf-8'))
+        except Exception:
+            got = []
+        for (ent, _), u in zip(ask, got if isinstance(got, list) else []):
+            b = wled_base(u)
+            if b:
+                out[ent] = b
+    return out
+
+
+# b-ce837a13 (1.0.76): the push holds MAX_ITEMS. The all_lights filler took every free place, and the plants, sprinklers and carts
+# added after it fell off the end (the recycling cart never reached the site). Now the filler gives way: lights that came only
+# through all_lights leave first, the last by entity id first; every listed or labeled item always goes.
+def fit_items(items, allow):
+    """(items within MAX_ITEMS, how many filler lights were left out). allow: the options list (entity id: kind). Pure."""
+    over = len(items) - MAX_ITEMS
+    if over <= 0:
+        return items, 0
+    filler = sorted((it.get('id') for it in items if it.get('kind') == 'light' and it.get('id') not in allow), reverse=True)
+    drop = set(filler[:over])
+    kept = [it for it in items if it.get('id') not in drop]
+    return kept[:MAX_ITEMS], len(drop)
+
 def led_sig(led):
     """What counts as a change for a controller: everything but small swings in watts (rounded to 10 W), which ride the heartbeat."""
     if not isinstance(led, dict):
@@ -1294,6 +1508,9 @@ def main():
     blabeled, bins_at, bins_said, send_bins = None, None, None, True   # 1.0.57 (R-0631 3.2): the trash_cart and recycling_cart labels
     send_porch = True   # 1.0.68 (R-0320 6.6): the package-on-porch switch rides every push unless the site refused it (until restart)
     send_leds = True   # 1.0.63 (R-0645 2.4): light controllers ride every push unless an older site refused the kind (until restart)
+    led_entries = [e for e in (opts.get('entities') or []) if isinstance(e, dict) and e.get('kind') == 'led_controller' and isinstance(e.get('entity'), str)]
+    wled_at, wled_said, fit_said = None, None, 0   # 1.0.76: each controller's WLED address (hourly) and the filler lights left out
+    whosts = {}
     areas, areas_at, areas_for, cut_said = {}, None, (), None
     sibs, picked_said, acut_said = {}, None, None
     adev, adev_at, adev_for = {}, None, ()
@@ -1351,6 +1568,20 @@ def main():
                 items = [it for it in items if it.get('kind') != 'led_controller']
             if not send_porch:
                 items = [it for it in items if it.get('kind') != 'porch_package']
+            if led_entries and send_leds:   # 1.0.76 (R-0645 2.10): each look's real colors and effect from the controller itself
+                if wled_at is None or time.monotonic() - wled_at >= WLED_EVERY_S:
+                    whosts, wled_at = wled_hosts(tok, led_entries), time.monotonic()
+                    wline = 'light controllers: %d of %d found on the house network' % (len(whosts), len(led_entries))
+                    if wline != wled_said:
+                        log(wline)
+                    wled_said = wline
+                for it in items:
+                    if it.get('kind') == 'led_controller' and whosts.get(it.get('id')):
+                        it['led'] = led_fill(it.get('led'), wled_looks_for(whosts[it['id']], time.monotonic()))
+            items, fcut = fit_items(items, allow)   # b-ce837a13: the filler lights give way, never a listed or labeled item
+            if fcut != fit_said and fcut:
+                log('all_lights: %d lights left out so every listed and labeled item fits the %d-item limit' % (fcut, MAX_ITEMS))
+            fit_said = fcut
             due = beat is None or time.monotonic() - beat >= HEARTBEAT_S
             send = items if due else changed(items, last)
             wl = watch_list(watch, states, opts, power_mod) if due and (watch_at is None or time.monotonic() - watch_at >= WATCH_EVERY_S) else None
