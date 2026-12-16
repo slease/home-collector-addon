@@ -45,7 +45,7 @@ FRIGATE_UNITS = ('ms', '%')   # 1.0.46: a frigate reading in any other unit is n
 MAX_ITEMS = 200
 
 
-VERSION = '1.0.76'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
+VERSION = '1.0.77'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
 
 
 def log(msg):
@@ -920,11 +920,20 @@ def wled_base(v):
     return 'http://' + m.group(1) + (':' + m.group(2) if m.group(2) else '')
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """1.0.77 (08's note on #1518): a redirect is refused, so a device on the house network cannot send the read elsewhere."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+WLED_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def wled_get(url):
-    """One GET on the house network: JSON, or None on any failure, a non-200 or an answer over WLED_CAP."""
+    """One GET on the house network: JSON, or None on any failure, a redirect, a non-200 or an answer over WLED_CAP."""
     try:
         req = urllib.request.Request(url, method='GET', headers={'User-Agent': 'lease-home-collector/wled-1'})
-        with urllib.request.urlopen(req, timeout=WLED_TIMEOUT_S) as r:
+        with WLED_OPENER.open(req, timeout=WLED_TIMEOUT_S) as r:
             if r.status != 200:
                 return None
             raw = r.read(WLED_CAP + 1)
@@ -1105,6 +1114,40 @@ def fit_items(items, allow):
     drop = set(filler[:over])
     kept = [it for it in items if it.get('id') not in drop]
     return kept[:MAX_ITEMS], len(drop)
+
+
+# 1.0.77 (R-0631): each cart's next pickup into Home Assistant's two date helpers (04.30 made them), so its own cards and
+# automations read the same day the site does (the weekly map with the one-day moves applied). The site sends the two dates on a
+# heartbeat answer; the add-on writes a helper only when Home Assistant's date differs, through input_datetime.set_datetime with
+# the date alone. A helper that does not exist is skipped. Nothing else is read or written.
+PICKUP_HELPERS = {'trash': 'input_datetime.next_trash_pickup', 'recycling': 'input_datetime.next_recycling_pickup'}
+DAY_RE = re.compile(r'^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$')
+
+
+def pickup_writes(pickups, states):
+    """[(helper entity, YYYY-MM-DD)] for each cart whose date from the site is a real date, whose helper exists in Home Assistant,
+    and whose helper does not already hold it. Pure."""
+    if not isinstance(pickups, dict):
+        return []
+    have = {x.get('entity_id'): str(x.get('state') or '') for x in (states if isinstance(states, list) else []) if isinstance(x, dict)}
+    out = []
+    for role, ent in PICKUP_HELPERS.items():
+        d = pickups.get(role)
+        if isinstance(d, str) and DAY_RE.match(d) and ent in have and have[ent][:10] != d:
+            out.append((ent, d))
+    return out
+
+
+def set_pickup(tok, ent, day):
+    """input_datetime.set_datetime with the date alone. True on a 200."""
+    body = json.dumps({'entity_id': ent, 'date': day}).encode('utf-8')
+    req = urllib.request.Request(CORE + '/services/input_datetime/set_datetime', data=body, method='POST', headers={'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
 
 def led_sig(led):
     """What counts as a change for a controller: everything but small swings in watts (rounded to 10 W), which ride the heartbeat."""
@@ -1625,6 +1668,8 @@ def main():
                     line, behind_said = behind_line(ans, behind_said)
                     if line:
                         log(line)
+                    for ent, day in pickup_writes(ans.get('pickups') if isinstance(ans, dict) else None, states):   # 1.0.77 (R-0631)
+                        log('next pickup: %s set to %s' % (ent, day) if set_pickup(tok, ent, day) else 'next pickup: could not set %s' % ent)
                     for it in send:
                         last[it['id']] = sig(it)
                     if due:

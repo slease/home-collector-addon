@@ -1,5 +1,5 @@
 name: Home collector
-version: "1.0.76"
+version: "1.0.77"
 slug: home_collector
 description: Sends allowlisted Home Assistant states to theleases.org, and plays, pauses and skips on the Sonos speakers it is told to.
 url: https://theleases.org/
@@ -43,6 +43,8 @@ init: false
 # 1.0.76 (R-0645 2.10, bug b-d9669dfb): a led_controller entry may name its WLED address (wled: its http address on the house network) or its light
 # (light: light.roofline_lights, whose Home Assistant device gives the address); the add-on reads the controller's looks (GET
 # only, hourly) to fill their colors and effect. Bug b-ce837a13: the all_lights filler gives way so carts and plants always fit.
+# 1.0.77 (R-0631): each cart's next pickup, from the site's heartbeat answer, into input_datetime.next_trash_pickup and
+# next_recycling_pickup (input_datetime.set_datetime, date only, only when it differs). The WLED read refuses redirects.
 homeassistant_api: true
 map:
   - media:ro
