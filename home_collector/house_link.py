@@ -599,6 +599,18 @@ def source_of(attrs):
     return 'other'
 
 
+TRACK_MAX = 9999   # the longest queue a track number is sent for
+
+
+def track_of(attrs):
+    """{'n', 'of'} from the Sonos entity's queue_position (1 is the first track) and queue_size (1.0.78, R-0523 4.1), or None. Both
+    must be whole numbers with 1 <= n <= of <= TRACK_MAX; anything else (one missing, 0, a string, n past the end) is None, so the
+    bar shows the album alone, never a guessed number. Pure."""
+    n, m = attrs.get('queue_position'), attrs.get('queue_size')
+    ok = lambda x: isinstance(x, int) and not isinstance(x, bool)
+    return {'n': n, 'of': m} if ok(n) and ok(m) and 1 <= n <= m <= TRACK_MAX else None
+
+
 def media_from(entity, j, allowed=None):
     """One speaker's state entry from Home Assistant's /states answer, in the fixed shape, or None when it is not one. allowed:
     the listed speakers, the only ones a group may name (Home Assistant's group_members, leader first, others dropped). Pure."""
@@ -612,6 +624,9 @@ def media_from(entity, j, allowed=None):
            'artist': clean_text(a.get('media_artist')), 'album': clean_text(a.get('media_album_name')), 'source': source_of(a)}
     if vol is not None:
         out['volume'] = vol
+    tr = track_of(a)   # 1.0.78 (R-0523 4.1): the queue's track N of M, only when Home Assistant has both
+    if tr:
+        out['track'] = tr
     gm = a.get('group_members')
     if isinstance(gm, list) and allowed is not None:
         g = []
