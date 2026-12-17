@@ -1,5 +1,5 @@
 name: Home collector
-version: "1.0.78"
+version: "1.0.79"
 slug: home_collector
 description: Sends allowlisted Home Assistant states to theleases.org, and plays, pauses and skips on the Sonos speakers it is told to.
 url: https://theleases.org/
@@ -47,6 +47,8 @@ init: false
 # next_recycling_pickup (input_datetime.set_datetime, date only, only when it differs). The WLED read refuses redirects.
 # 1.0.78 (R-0523 4.1): the house link's speaker state carries the queue's track N of M (queue_position and queue_size, both
 # whole and in order, else left out), for the now-playing bar's Track 3 of 11. No new read.
+# 1.0.79 (b-3f115101): the room_temp label on each room's thermometer (the entity, or its device's first temperature sensor);
+# each goes as kind sensor with role room_temp, and the site's Comfort counts only those as rooms once any carries it. No new option.
 homeassistant_api: true
 map:
   - media:ro

@@ -45,7 +45,7 @@ FRIGATE_UNITS = ('ms', '%')   # 1.0.46: a frigate reading in any other unit is n
 MAX_ITEMS = 200
 
 
-VERSION = '1.0.78'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
+VERSION = '1.0.79'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
 
 
 def log(msg):
@@ -798,6 +798,79 @@ def with_bins(states, watch, listed, labeled):
     return out, roles, sorted(set(left))
 
 
+# ---- Room thermometers (1.0.79, roadmap R-0008, b-3f115101, 12/16/26). No sensor is named in the options or in code:
+# put the Home Assistant label `room_temp` on each room's thermometer (the entity, or its device: then its first sensor with a degree
+# unit, the shortest entity id first). The thermostat zones need none: they are kind climate and always count. Hourly (AREA_EVERY_S),
+# or when the add-on starts, one template call asks for that one label's entities and devices; no other label id is asked about.
+# Each thermometer goes as kind sensor with role room_temp, so the site's Comfort counts only these as rooms once any carries it.
+# An entity the entities option lists as a sensor keeps its listing and gains the role; one listed under another kind, and a labeled
+# entity that is not a sensor with a degree unit, are left out, and the Log says so. A reading, its unit, its time and its room only.
+ROOM_LABEL = 'room_temp'
+ROOMS_TEMPLATE = ("{%- set e = namespace(dev=[]) -%}"
+                  "{%- if 'room_temp' in labels() -%}"
+                  "{%- for d in label_devices('room_temp') -%}{%- set e.dev = e.dev + [device_entities(d) | list] -%}{%- endfor -%}"
+                  "{{ [label_entities('room_temp') | list, e.dev] | tojson }}"
+                  "{%- else -%}{{ [[], []] | tojson }}{%- endif -%}")
+
+
+def parse_rooms(got):
+    """The template's answer, checked: [[entity ids], [[a device's entity ids], ...]] -> {'direct': [ids], 'devices': [[ids], ...]},
+    or None when the answer is not that shape. Pure."""
+    if not (isinstance(got, list) and len(got) == 2 and isinstance(got[0], list) and isinstance(got[1], list)):
+        return None
+    ids = lambda xs: [x for x in xs if isinstance(x, str) and EID_RE.match(x)] if isinstance(xs, list) else []
+    return {'direct': ids(got[0]), 'devices': [ids(d) for d in got[1] if isinstance(d, list)]}
+
+
+def get_rooms(tok):
+    """{'direct', 'devices'} through Core's template API (one call), or None when it fails: then no thermometer carries the role, and
+    the site's Comfort keeps its own rules."""
+    body = json.dumps({'template': ROOMS_TEMPLATE}).encode('utf-8')
+    req = urllib.request.Request(CORE + '/template', data=body, method='POST', headers={'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return parse_rooms(json.loads(r.read().decode('utf-8')))
+    except Exception:
+        return None
+
+
+def with_rooms(states, watch, listed, labeled):
+    """The watch list plus each labeled room thermometer as kind sensor, the set of their ids (each one carries role room_temp), and
+    the entity ids left out (not a sensor with a degree unit, or listed in the entities option under another kind).
+    labeled: get_rooms()'s answer (None or {}: nothing). Pure."""
+    out, rooms, left = dict(watch), set(), []
+    if not labeled:
+        return out, rooms, left
+    deg = {x['entity_id'] for x in states if isinstance(x, dict) and isinstance(x.get('entity_id'), str) and x['entity_id'].startswith('sensor.')
+           and is_degrees((x.get('attributes') or {}).get('unit_of_measurement'))} if isinstance(states, list) else set()
+    picked = []
+    for e in labeled.get('direct', []):
+        (picked if e in deg else left).append(e)
+    for dev in labeled.get('devices', []):
+        picked += sorted((e for e in dev if e in deg), key=lambda e: (len(e), e))[:1]
+    for e in dict.fromkeys(picked):
+        if e in listed and listed[e] != 'sensor':
+            left.append(e)
+            continue
+        rooms.add(e)
+        out[e] = 'sensor'
+    return out, rooms, sorted(set(left))
+
+
+def rooms_line(rooms, left):
+    """The one Log line for what the room_temp label found (said when it changes). Pure."""
+    line = 'room temps: %d labeled' % len(rooms)
+    if left:
+        line += '; left out (not a temperature sensor, or listed in entities under another kind): %s' % ', '.join(left)[:300]
+    return line
+
+
+def refuses_rooms(code, ans):
+    """True when the site answered 400 about a sensor's role (1.0.79): a site from before it. Pure."""
+    m = str(ans.get('message', '')) if isinstance(ans, dict) else ''
+    return code == 400 and ('room_temp' in m or 'carries a role' in m)
+
+
 def bins_line(roles, left):
     """The one Log line for what the cart labels found (said when it changes). Pure."""
     found = ', '.join('%s %s' % (r, e) for e, r in sorted(roles.items(), key=lambda x: BIN_ROLES.index(x[1])))
@@ -1106,13 +1179,22 @@ def wled_hosts(tok, entries):
 # added after it fell off the end (the recycling cart never reached the site). Now the filler gives way: lights that came only
 # through all_lights leave first, the last by entity id first; every listed or labeled item always goes.
 def fit_items(items, allow):
-    """(items within MAX_ITEMS, how many filler lights were left out). allow: the options list (entity id: kind). Pure."""
+    """(items within MAX_ITEMS, how many filler lights were left out). allow: the options list (entity id: kind). Pure.
+    1.0.79 (b-3f115101, 08's check against b-8004a702): a room thermometer (role room_temp) is never the one cut. The room_temp
+    label adds its sensors at the end of the watch list, so a list still over the limit after the filler lights give way would cut
+    them first; they keep their places, and the last other items give way instead, in the same order as before."""
     over = len(items) - MAX_ITEMS
     if over <= 0:
         return items, 0
     filler = sorted((it.get('id') for it in items if it.get('kind') == 'light' and it.get('id') not in allow), reverse=True)
     drop = set(filler[:over])
     kept = [it for it in items if it.get('id') not in drop]
+    if len(kept) > MAX_ITEMS:
+        rooms = [it for it in kept if it.get('role') == 'room_temp'][:MAX_ITEMS]
+        room_ids = {id(it) for it in rooms}
+        rest = [it for it in kept if id(it) not in room_ids][:MAX_ITEMS - len(rooms)]
+        keep = room_ids | {id(it) for it in rest}
+        kept = [it for it in kept if id(it) in keep]
     return kept[:MAX_ITEMS], len(drop)
 
 
@@ -1160,7 +1242,7 @@ def led_sig(led):
     return json.dumps(d, sort_keys=True, separators=(',', ':'))
 
 
-def items_from_states(states, allow, areas=None, siblings=None, now=None, plants=None, irrigation=None, bins=None, bins_checked=None):
+def items_from_states(states, allow, areas=None, siblings=None, now=None, plants=None, irrigation=None, bins=None, bins_checked=None, rooms=None):
     """Home Assistant's /api/states answer filtered to the allowlist and turned into the site's items, in allowlist order.
     areas: {light or appliance id: area name}; a light or appliance carries its area (its room) as `area`, nothing else does.
     siblings: {appliance id: the sensor id reading its time remaining}; an appliance carries that as `value`, unit min."""
@@ -1237,6 +1319,8 @@ def items_from_states(states, allow, areas=None, siblings=None, now=None, plants
             item['spots'], item['role'] = list(pm['spots']), pm['role']
         if role:
             item['role'] = role
+        if rooms and eid in rooms and kind == 'sensor' and is_degrees(item.get('unit')):
+            item['role'] = 'room_temp'   # 1.0.79: a room's thermometer (the room_temp label), for Comfort
         if kind == 'bins' and bins_checked:
             item['reported'] = bins_checked   # 1.0.57: the last cart check's time (the trash_check label)
         if kind == 'led_controller':
@@ -1549,6 +1633,7 @@ def main():
     all_irrigation = opts.get('all_irrigation', True) is not False   # 1.0.49 (R-0010 3.1): the Rachio entities
     send_irrigation, irrigation_said = True, None   # 1.0.49: irrigation items ride every push unless an older site refused the kind
     blabeled, bins_at, bins_said, send_bins = None, None, None, True   # 1.0.57 (R-0631 3.2): the trash_cart and recycling_cart labels
+    rlabeled, rooms_at, rooms_said, send_rooms = None, None, None, True   # 1.0.79: the room_temp label (room thermometers, for Comfort)
     send_porch = True   # 1.0.68 (R-0320 6.6): the package-on-porch switch rides every push unless the site refused it (until restart)
     send_leds = True   # 1.0.63 (R-0645 2.4): light controllers ride every push unless an older site refused the kind (until restart)
     led_entries = [e for e in (opts.get('entities') or []) if isinstance(e, dict) and e.get('kind') == 'led_controller' and isinstance(e.get('entity'), str)]
@@ -1601,12 +1686,19 @@ def main():
             if bline != bins_said and bline:
                 log(bline)
             bins_said = bline
+            if rooms_at is None or time.monotonic() - rooms_at >= AREA_EVERY_S:
+                rlabeled, rooms_at = get_rooms(tok), time.monotonic()
+            watch, rids, rleft = with_rooms(states, watch, allow, rlabeled)
+            rline = rooms_line(rids, rleft) if (rids or rleft) else None
+            if rline != rooms_said and rline:
+                log(rline)
+            rooms_said = rline
             degree = {x.get('entity_id') for x in states if isinstance(x, dict) and is_degrees((x.get('attributes') or {}).get('unit_of_measurement'))} if isinstance(states, list) else set()
             lights = tuple(sorted(e for e, k in watch.items() if k in ('light', 'appliance', 'climate') or (k == 'sensor' and e in degree)))   # each one's room (1.0.36: zones and temperature sensors too)
             if lights != areas_for or areas_at is None or time.monotonic() - areas_at >= AREA_EVERY_S:
                 areas, areas_at, areas_for = get_areas(tok, list(lights)), time.monotonic(), lights
                 sibs = get_siblings(tok, [e for e in lights if watch.get(e) == 'appliance'])
-            items = items_from_states(states, watch, areas, sibs, time.time(), pmeta, iroles, broles, bchecked)
+            items = items_from_states(states, watch, areas, sibs, time.time(), pmeta, iroles, broles, bchecked, rids if send_rooms else None)
             if not send_leds:
                 items = [it for it in items if it.get('kind') != 'led_controller']
             if not send_porch:
@@ -1642,6 +1734,11 @@ def main():
                     log('the site does not take cart readings yet; pushes go without them until the add-on restarts')
                     send_bins = False
                     code, ans = push(url, payload(send, 'heartbeat' if due else 'change', wl, send_version, send_reported, send_plants, send_irrigation, False))
+                if send_rooms and any(it.get('role') == 'room_temp' for it in send) and refuses_rooms(code, ans):   # a site from before 1.0.79
+                    log('the site does not take room thermometers yet; pushes go without the room_temp mark until the add-on restarts')
+                    send_rooms = False
+                    send = [{k: v for k, v in it.items() if not (k == 'role' and v == 'room_temp')} for it in send]
+                    code, ans = push(url, payload(send, 'heartbeat' if due else 'change', wl, send_version, send_reported, send_plants, send_irrigation, send_bins))
                 if send_leds and refuses_leds(code, ans):   # a site from before 1.0.63 (a rollback)
                     log('the site does not take light controllers yet; pushes go without them until the add-on restarts')
                     send_leds = False
