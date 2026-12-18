@@ -45,7 +45,7 @@ FRIGATE_UNITS = ('ms', '%')   # 1.0.46: a frigate reading in any other unit is n
 MAX_ITEMS = 200
 
 
-VERSION = '1.0.79'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
+VERSION = '1.0.80'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
 
 
 def log(msg):
@@ -1178,6 +1178,20 @@ def wled_hosts(tok, entries):
 # b-ce837a13 (1.0.76): the push holds MAX_ITEMS. The all_lights filler took every free place, and the plants, sprinklers and carts
 # added after it fell off the end (the recycling cart never reached the site). Now the filler gives way: lights that came only
 # through all_lights leave first, the last by entity id first; every listed or labeled item always goes.
+def cut_counts(before, kept):
+    """1.0.80 (bug b-8004a702): what this push left out to fit, {'lights': n, 'other': m}, from the items it meant to send and the
+    ones it kept, so Site Status counts only real cuts (never an entity only a job reads). Pure."""
+    have = {id(it) for it in kept}
+    gone = [it for it in before if id(it) not in have]
+    lights = sum(1 for it in gone if it.get('kind') == 'light')
+    return {'lights': lights, 'other': len(gone) - lights}
+
+
+def refuses_cut(code, ans):
+    """True when the site answered 400 naming the cut field (1.0.80): a site from before it. Pure."""
+    return code == 400 and isinstance(ans, dict) and '"cut"' in str(ans.get('message', ''))
+
+
 def fit_items(items, allow):
     """(items within MAX_ITEMS, how many filler lights were left out). allow: the options list (entity id: kind). Pure.
     1.0.79 (b-3f115101, 08's check against b-8004a702): a room thermometer (role room_temp) is never the one cut. The room_temp
@@ -1224,6 +1238,52 @@ def set_pickup(tok, ent, day):
     """input_datetime.set_datetime with the date alone. True on a 200."""
     body = json.dumps({'entity_id': ent, 'date': day}).encode('utf-8')
     req = urllib.request.Request(CORE + '/services/input_datetime/set_datetime', data=body, method='POST', headers={'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+# 1.0.80 (b-88d3bf73): the student's school days into two Home Assistant helpers, named in the options school_today and
+# school_tomorrow (input_booleans; blank is off), so no person's name is in this file: on means school. The site sends
+# school { today, tomorrow } on a heartbeat answer, each true, false or null from its school calendar; the add-on turns a helper on
+# or off only when Home Assistant's state differs, and leaves it alone on null (a school year the site has not loaded yet; a
+# possible weather make-up day is off). A helper that does not exist is skipped. Nothing else is read or written.
+SCHOOL_KEYS = ('today', 'tomorrow')
+
+
+def school_helpers(opts):
+    """{'today': entity id, 'tomorrow': entity id} from the options, each a valid input_boolean id or left out. Pure."""
+    out = {}
+    for k in SCHOOL_KEYS:
+        v = str((opts or {}).get('school_' + k) or '').strip().lower()
+        if EID_RE.match(v) and v.split('.')[0] == 'input_boolean':
+            out[k] = v
+    return out
+
+
+def school_writes(school, states, helpers):
+    """[(helper entity, 'on' or 'off')] for each day the site gave as true or false, whose helper is named in the options, exists in
+    Home Assistant and does not already hold that state. Pure."""
+    if not isinstance(school, dict) or not helpers:
+        return []
+    have = {x.get('entity_id'): str(x.get('state') or '') for x in (states if isinstance(states, list) else []) if isinstance(x, dict)}
+    out = []
+    for key, ent in helpers.items():
+        v = school.get(key)
+        if v is True or v is False:
+            want = 'on' if v else 'off'
+            if ent in have and have[ent] != want:
+                out.append((ent, want))
+    return out
+
+
+def set_school(tok, ent, want):
+    """input_boolean.turn_on or turn_off for one helper. True on a 200."""
+    body = json.dumps({'entity_id': ent}).encode('utf-8')
+    svc = 'turn_on' if want == 'on' else 'turn_off'
+    req = urllib.request.Request(CORE + '/services/input_boolean/' + svc, data=body, method='POST', headers={'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json'})
     try:
         with urllib.request.urlopen(req, timeout=20) as r:
             return r.status == 200
@@ -1365,7 +1425,7 @@ def refuses_bins(code, ans):
     return code == 400 and isinstance(ans, dict) and 'bins' in str(ans.get('message', ''))
 
 
-def payload(items, reason, watching=None, version=True, reported=True, plants=True, irrigation=True, bins=True):
+def payload(items, reason, watching=None, version=True, reported=True, plants=True, irrigation=True, bins=True, cut=None):
     """The push body. watching (a heartbeat only, at most hourly): the entity ids this add-on watches, for Site Status.
     addon (1.0.29): this add-on's VERSION, on every push, so Site Status can say when the house runs an older one; version=False
     leaves it out, for a site from before 1.0.29 that refuses the field."""
@@ -1378,6 +1438,8 @@ def payload(items, reason, watching=None, version=True, reported=True, plants=Tr
     if not reported:   # 1.0.34: a site that refuses `reported` gets the items without it
         items = [{k: v for k, v in it.items() if k != 'reported'} for it in items]
     b = {'v': 1, 'reason': reason, 'items': items[:MAX_ITEMS]}
+    if cut is not None and reason == 'heartbeat':   # 1.0.80 (bug b-8004a702): what this push left out to fit, on a heartbeat only
+        b['cut'] = {'lights': int(cut.get('lights', 0)), 'other': int(cut.get('other', 0))}
     if version:
         b['addon'] = VERSION
     if watching is not None and reason == 'heartbeat':
@@ -1633,6 +1695,7 @@ def main():
     all_irrigation = opts.get('all_irrigation', True) is not False   # 1.0.49 (R-0010 3.1): the Rachio entities
     send_irrigation, irrigation_said = True, None   # 1.0.49: irrigation items ride every push unless an older site refused the kind
     blabeled, bins_at, bins_said, send_bins = None, None, None, True   # 1.0.57 (R-0631 3.2): the trash_cart and recycling_cart labels
+    send_cut = True   # 1.0.80 (bug b-8004a702): the cut count rides each heartbeat unless an older site refused it (until restart)
     rlabeled, rooms_at, rooms_said, send_rooms = None, None, None, True   # 1.0.79: the room_temp label (room thermometers, for Comfort)
     send_porch = True   # 1.0.68 (R-0320 6.6): the package-on-porch switch rides every push unless the site refused it (until restart)
     send_leds = True   # 1.0.63 (R-0645 2.4): light controllers ride every push unless an older site refused the kind (until restart)
@@ -1713,15 +1776,21 @@ def main():
                 for it in items:
                     if it.get('kind') == 'led_controller' and whosts.get(it.get('id')):
                         it['led'] = led_fill(it.get('led'), wled_looks_for(whosts[it['id']], time.monotonic()))
+            pre = items
             items, fcut = fit_items(items, allow)   # b-ce837a13: the filler lights give way, never a listed or labeled item
             if fcut != fit_said and fcut:
                 log('all_lights: %d lights left out so every listed and labeled item fits the %d-item limit' % (fcut, MAX_ITEMS))
             fit_said = fcut
+            cut_now = cut_counts(pre, items)   # 1.0.80: what this push left out, for Site Status's line (bug b-8004a702)
             due = beat is None or time.monotonic() - beat >= HEARTBEAT_S
             send = items if due else changed(items, last)
             wl = watch_list(watch, states, opts, power_mod) if due and (watch_at is None or time.monotonic() - watch_at >= WATCH_EVERY_S) else None
             if send or due:
-                code, ans = push(url, payload(send, 'heartbeat' if due else 'change', wl, send_version, send_reported, send_plants, send_irrigation, send_bins))
+                code, ans = push(url, payload(send, 'heartbeat' if due else 'change', wl, send_version, send_reported, send_plants, send_irrigation, send_bins, cut_now if send_cut else None))
+                if send_cut and due and refuses_cut(code, ans):   # a site from before 1.0.80
+                    log('the site does not take the cut count yet; heartbeats go without it until the add-on restarts')
+                    send_cut = False
+                    code, ans = push(url, payload(send, 'heartbeat' if due else 'change', wl, send_version, send_reported, send_plants, send_irrigation, send_bins))
                 if send_plants and refuses_plant(code, ans):   # a site from before 1.0.45 (a rollback): every push would be refused
                     log('the site does not take plant readings yet; pushes go without them until the add-on restarts')
                     send_plants = False
@@ -1767,6 +1836,8 @@ def main():
                         log(line)
                     for ent, day in pickup_writes(ans.get('pickups') if isinstance(ans, dict) else None, states):   # 1.0.77 (R-0631)
                         log('next pickup: %s set to %s' % (ent, day) if set_pickup(tok, ent, day) else 'next pickup: could not set %s' % ent)
+                    for ent, want in school_writes(ans.get('school') if isinstance(ans, dict) else None, states, school_helpers(opts)):   # 1.0.80 (b-88d3bf73)
+                        log('school: %s turned %s' % (ent, want) if set_school(tok, ent, want) else 'school: could not set %s' % ent)
                     for it in send:
                         last[it['id']] = sig(it)
                     if due:

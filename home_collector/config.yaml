@@ -1,5 +1,5 @@
 name: Home collector
-version: "1.0.79"
+version: "1.0.80"
 slug: home_collector
 description: Sends allowlisted Home Assistant states to theleases.org, and plays, pauses and skips on the Sonos speakers it is told to.
 url: https://theleases.org/
@@ -49,6 +49,8 @@ init: false
 # whole and in order, else left out), for the now-playing bar's Track 3 of 11. No new read.
 # 1.0.79 (b-3f115101): the room_temp label on each room's thermometer (the entity, or its device's first temperature sensor);
 # each goes as kind sensor with role room_temp, and the site's Comfort counts only those as rooms once any carries it. No new option.
+# 1.0.80 (b-8004a702, b-88d3bf73): each heartbeat carries its own cut count for Site Status; the student's school today and tomorrow,
+# from the site's heartbeat answer, into the two input_booleans named in school_today and school_tomorrow, only on a change.
 homeassistant_api: true
 map:
   - media:ro
@@ -126,6 +128,9 @@ options:
   wake_stage: ""
   wake_active: ""
   wake_log: ""
+  # 1.0.80 (b-88d3bf73): two input_booleans, on on a school day, set from the site's school calendar only when they differ; blank is off
+  school_today: ""
+  school_tomorrow: ""
   # 1.0.32 (R-0517): the Sonos speakers the site may play, pause, skip and set the volume on, through Home Assistant's Sonos
   # integration, over one outbound WebSocket to the site (no port opened). Each is a media_player entity id and the name the site
   # shows; blank (the default) keeps the link off. Plex albums also need plex_url and plex_token, and the speakers linked to Plex.
@@ -172,6 +177,8 @@ schema:
   wake_stage: str?
   wake_active: str?
   wake_log: str?
+  school_today: str?
+  school_tomorrow: str?
   lan_prefix: str?
   power_exclude:
     - str
