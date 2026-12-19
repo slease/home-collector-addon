@@ -1,5 +1,5 @@
 name: Home collector
-version: "1.0.80"
+version: "1.0.81"
 slug: home_collector
 description: Sends allowlisted Home Assistant states to theleases.org, and plays, pauses and skips on the Sonos speakers it is told to.
 url: https://theleases.org/
@@ -51,6 +51,9 @@ init: false
 # each goes as kind sensor with role room_temp, and the site's Comfort counts only those as rooms once any carries it. No new option.
 # 1.0.80 (b-8004a702, b-88d3bf73): each heartbeat carries its own cut count for Site Status; the student's school today and tomorrow,
 # from the site's heartbeat answer, into the two input_booleans named in school_today and school_tomorrow, only on a change.
+# 1.0.81 (Birds 1.1): the birds job. Reads the history of the one event entity named in birds_event (Birdfy's bird visit) and the
+# one image entity in birds_photo, and the state of the one battery sensor in birds_battery, then GETs that visit's photo (image_proxy) and clip (birdfy_connect/video) from Core's API, and
+# posts each visit once to the site's birds routes. No new permission and no write to Home Assistant. Blank birds_event: off.
 homeassistant_api: true
 map:
   - media:ro
@@ -149,6 +152,15 @@ options:
   # label (person, car, package or doorbell) and at_door, true only for the porch cameras. Empty sends nothing. The site takes it
   # only while cameras are allowed on Site Status.
   detections: []
+  # 1.0.81 (Birds 1.1): the bird feeder camera (the Birdfy integration). birds_event is its bird-visit event entity
+  # (event.backyard_garden_bird_visit), birds_photo its last-visit image entity (image.backyard_garden_last_visit_photo), and
+  # birds_clips false sends the photo and words without the clip. birds_battery is the camera's battery sensor
+  # (sensor.backyard_garden_battery, %), sent when it changes and at most hourly otherwise; blank sends none. Blank birds_event keeps the job off. The site takes visits only
+  # while cameras are allowed on Site Status. Entity ids and Home Assistant addresses stay on this machine.
+  birds_event: ""
+  birds_photo: ""
+  birds_clips: true
+  birds_battery: ""
   # The Powerwall gateway's live readings (1.0.14, R-0416 5.2) are found by themselves: from Home Assistant's Tesla Powerwall
   # integration, or with none (1.0.15) from sensors named sensor.powerwall_* and sensor.tesla_* (REST sensors from a gateway app).
   # Only when the Log tab says a reading is ambiguous or missing, name its sensor here (an entity id, kept on this machine).
@@ -179,6 +191,10 @@ schema:
   wake_log: str?
   school_today: str?
   school_tomorrow: str?
+  birds_event: str?
+  birds_photo: str?
+  birds_clips: bool?
+  birds_battery: str?
   lan_prefix: str?
   power_exclude:
     - str
