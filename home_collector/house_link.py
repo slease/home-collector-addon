@@ -34,6 +34,16 @@ What it does, and nothing more:
 - Runs on its own thread. A failure, a drop or a slow Home Assistant never touches the push loop. It reconnects with backoff
   (BACKOFF, with jitter), and with sonos_speakers empty it never connects.
 
+- Make leader (1.0.84, R-0523 4.3, the owner asked 12/19/26 to change the lead device, with a seamless handover): { t: 'cmd', id, kind: 'lead',
+  speaker } names the speaker that should lead its group, nothing else rides along. Home Assistant has no hand-over (join under a
+  new leader stops the music), so this is the one place the add-on talks to a Sonos itself, on the house LAN: it reads the group
+  from Home Assistant (group_members, leader first), takes the two speakers' addresses from Home Assistant's own device record
+  (its Sonos configuration_url) or the optional ip on their sonos_speakers lines, uses an address only when it is a LAN_PREFIX
+  /24 address (lan_prefix, 1.0.30) and belongs to a speaker in sonos_speakers, never a host taken from any text, reads the new
+  leader's RINCON id from its device description (it must match RINCON_ + 12 hex + 0 + 4 digits), and sends Sonos's own
+  AVTransport DelegateGroupCoordinationTo to the current leader, so the music keeps playing. Short timeouts, redirects refused,
+  small answers only. It reads the group back and answers ok only when the new speaker leads. The Log says the outcome code,
+  never an address.
 - Guest light scenes (1.0.39, R-0035 1.3): the guest_scenes option lists at most SCENES_MAX Home Assistant
   scene entities with the name the site shows. The hello sends each one's place in that list (1 to SCENES_MAX), its name and
   whether it is the All off scene, never the entity id. The site's only scene command is { t: 'cmd', id, kind: 'scene', scene: N },
@@ -74,7 +84,7 @@ SPEAKER_RE = re.compile(r'^media_player\.[a-z0-9_]{1,80}$')
 SPOTIFY_RE = re.compile(r'^spotify:(album|track|playlist):[A-Za-z0-9]{10,40}$')   # playlist: 1.0.50 (R-0523 1.2), one at a time
 PLEX_KEY_RE = re.compile(r'^\d{1,12}$')
 ID_RE = re.compile(r'^c-[0-9a-f]{16}$')
-KINDS = ('play', 'pause', 'resume', 'next', 'volume', 'join', 'unjoin', 'scene', 'family')
+KINDS = ('play', 'pause', 'resume', 'next', 'volume', 'join', 'unjoin', 'scene', 'family', 'lead')
 SCENE_RE = re.compile(r'^scene\.[a-z0-9_]{1,80}$')
 PRESENCE_RE = re.compile(r'^(person|device_tracker|binary_sensor)\.[a-z0-9_]{1,80}$')
 SCENES_MAX = 6         # guest_scenes (1.0.39, R-0035)
@@ -88,7 +98,7 @@ SERVICES = ('play_media', 'media_pause', 'media_play', 'media_next_track', 'volu
 SOFT = ('shuffle_set',)   # 1.0.50: a refused shuffle off never stops the Play (the speaker keeps its own shuffle)
 STATES = ('playing', 'paused', 'idle', 'off', 'buffering', 'on', 'standby', 'unavailable', 'unknown')
 WHY = ('not_allowed', 'bad_command', 'ha_refused', 'ha_unreachable', 'no_plex', 'plex_not_found', 'not_started', 'busy', 'failed',
-       'someone_home', 'presence_unknown')
+       'someone_home', 'presence_unknown', 'not_grouped', 'no_hand_over')
 SPEAKERS_MAX, URIS_MAX, NAME_MAX, FRAME_MAX = 12, 30, 40, 16 * 1024
 MEMBERS_MAX = 9        # a join's members (1.0.33, R-0517 4.2)
 TEXT_MAX = 120         # a state frame's title, artist and album
@@ -396,6 +406,149 @@ def ha_state(tok, entity, http):
     v = (j.get('attributes') or {}).get('volume_level') if isinstance(j, dict) else None
     vol = int(round(float(v) * 100)) if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 1 else None
     return st, vol
+
+
+LEAD_PREFIX_RE = re.compile(r'^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){2}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$')
+IP_RE = re.compile(r'^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$')
+CONFIG_URL_RE = re.compile(r'^http://((?:\d{1,3}\.){3}\d{1,3}):1400(?:/|$)')
+RINCON_RE = re.compile(r'^RINCON_[0-9A-F]{12}0\d{4}$')
+UDN_RE = re.compile(r'<UDN>uuid:([A-Za-z0-9_]{10,40})</UDN>')
+LEAD_TIMEOUT_S = 5     # one call to a speaker on the LAN (1.0.84)
+LEAD_CAP = 65536       # the most a speaker's answer is read (1.0.84)
+SOAP_URN = 'urn:schemas-upnp-org:service:AVTransport:1'
+
+
+class _NoRedirectLan(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+LAN_OPENER = urllib.request.build_opener(_NoRedirectLan)
+
+
+def lan_http(method, url, headers, body, timeout):
+    """One short call to a speaker on the house LAN (1.0.84): no redirect, an answer read up to LEAD_CAP. (status, bytes); raises on a network failure."""
+    req = urllib.request.Request(url, data=body, method=method, headers=dict(headers or {}))
+    try:
+        with LAN_OPENER.open(req, timeout=timeout) as r:
+            return r.status, r.read(LEAD_CAP)
+    except urllib.error.HTTPError as e:
+        return e.code, b''
+
+
+def lan_ok(ip, cfg):
+    """True when ip is an IPv4 address in the option lan_prefix's /24 (.1 to .254), a private range. Pure."""
+    v = str((cfg or {}).get('lan_prefix') or '').strip().rstrip('.')
+    if not LEAD_PREFIX_RE.fullmatch(v) or not isinstance(ip, str) or not IP_RE.fullmatch(ip):
+        return False
+    a, b = (int(x) for x in v.split('.')[:2])
+    if not (a == 10 or (a == 172 and 16 <= b <= 31) or (a == 192 and b == 168)):
+        return False
+    last = ip.rsplit('.', 1)
+    return last[0] == v and 1 <= int(last[1]) <= 254
+
+
+def option_ips(opts):
+    """{entity_id: ip} from the optional ip on each sonos_speakers line (1.0.84). Pure; a line with none is left out."""
+    out = {}
+    for s in opts.get('sonos_speakers') or []:
+        eid = str((s or {}).get('entity') or '').strip().lower()
+        ip = str((s or {}).get('ip') or '').strip()
+        if SPEAKER_RE.fullmatch(eid) and ip:
+            out[eid] = ip
+    return out
+
+
+def ha_group(tok, entity, http):
+    """The entity's group_members from Home Assistant (leader first), or None when it cannot be read."""
+    try:
+        status, data = http('GET', CORE + '/states/' + entity, {'Authorization': 'Bearer ' + tok}, None, 10)
+        if status != 200:
+            return None
+        g = (json.loads(data.decode('utf-8')).get('attributes') or {}).get('group_members')
+    except Exception:
+        return None
+    return [x for x in g if isinstance(x, str)] if isinstance(g, list) else None
+
+
+def ha_speaker_ip(tok, entity, http):
+    """The speaker's address from Home Assistant's device record (a Sonos device's configuration_url, http://IP:1400/...), or None.
+    Only the address is taken, and only when the text has exactly that shape; the entity is one already checked against the allowlist."""
+    tpl = "{{ device_attr('%s', 'configuration_url') }}" % entity
+    try:
+        status, data = http('POST', CORE + '/template', {'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json'},
+                            json.dumps({'template': tpl}).encode('utf-8'), 10)
+        if status != 200:
+            return None
+        m = CONFIG_URL_RE.match(data.decode('utf-8').strip())
+    except Exception:
+        return None
+    return m.group(1) if m else None
+
+
+def soap_delegate(rincon):
+    return ('<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+            's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:DelegateGroupCoordinationTo xmlns:u="' + SOAP_URN + '">'
+            '<InstanceID>0</InstanceID><NewCoordinator>' + rincon + '</NewCoordinator><RejoinGroup>1</RejoinGroup>'
+            '</u:DelegateGroupCoordinationTo></s:Body></s:Envelope>').encode('utf-8')
+
+
+def run_lead(cmd, cfg, allowed, tok, http, lan=None, sleep=time.sleep, clock=time.monotonic):
+    """Make cmd['speaker'] lead its group without stopping the music (1.0.84). Returns the result frame. Never raises.
+    The only calls: Home Assistant reads (the group, the two device records) and, on the LAN, one GET of the new leader's device
+    description and one SOAP POST to the current leader, each only to a lan_prefix address of a speaker in sonos_speakers."""
+    lan = lan or lan_http
+    new = cmd['speaker']
+    out = {'t': 'result', 'id': cmd['id'], 'ok': False, 'state': 'unknown'}
+    try:
+        grp = ha_group(tok, new, http)
+        if not grp or new not in grp or len(grp) < 2:
+            out['why'] = 'not_grouped'
+            return out
+        out['state'] = ha_state(tok, new, http)[0]
+        cur = grp[0]
+        if cur == new:
+            out['ok'] = True   # already the leader: nothing to hand over
+            return out
+        if cur not in allowed or SPEAKER_RE.fullmatch(cur) is None:
+            out['why'] = 'not_allowed'
+            return out
+        ips = option_ips(cfg)
+        ip_cur = ips.get(cur) or ha_speaker_ip(tok, cur, http)
+        ip_new = ips.get(new) or ha_speaker_ip(tok, new, http)
+        if not (lan_ok(ip_cur, cfg) and lan_ok(ip_new, cfg)) or ip_cur == ip_new:
+            out['why'] = 'no_hand_over'
+            return out
+        status, data = lan('GET', 'http://' + ip_new + ':1400/xml/device_description.xml', {}, None, LEAD_TIMEOUT_S)
+        m = UDN_RE.search(data.decode('utf-8', 'replace')) if status == 200 else None
+        if not m or not RINCON_RE.fullmatch(m.group(1)):
+            out['why'] = 'no_hand_over'
+            return out
+        status, _ = lan('POST', 'http://' + ip_cur + ':1400/MediaRenderer/AVTransport/Control',
+                        {'Content-Type': 'text/xml; charset="utf-8"', 'SOAPACTION': '"' + SOAP_URN + '#DelegateGroupCoordinationTo"'},
+                        soap_delegate(m.group(1)), LEAD_TIMEOUT_S)
+        if status != 200:
+            out['why'] = 'no_hand_over'
+            return out
+        end = clock() + READ_S
+        while True:
+            g = ha_group(tok, new, http)
+            if g and g[0] == new:
+                break
+            if clock() >= end:
+                out['why'] = 'no_hand_over'
+                out['state'] = ha_state(tok, new, http)[0]
+                return out
+            sleep(0.5)
+        st, vol = ha_state(tok, new, http)
+        out['state'] = st
+        if vol is not None:
+            out['volume'] = vol
+        out['ok'] = True
+        return out
+    except Exception:
+        out['why'] = 'no_hand_over'
+        return out
 
 
 def run_command(cmd, cfg, tok, http, sleep=time.sleep, clock=time.monotonic, later=None):
@@ -982,6 +1135,12 @@ def _serve(w, speakers, cfg, tok, http, log, clock, allowed, kick, scenes=(), pr
         if queuing['t'] is not None and queuing['t'].is_alive():
             log('house link: %s on %s: busy (still queuing the last Play)' % (cmd['kind'], name))
             w.send_text(json.dumps({'t': 'result', 'id': cmd['id'], 'ok': False, 'state': 'unknown', 'why': 'busy'}, separators=(',', ':')))
+            continue
+        if cmd['kind'] == 'lead':   # 1.0.84: hand the group over to this speaker; its own call, never a Home Assistant action
+            res = run_lead(cmd, cfg, allowed, tok, http)
+            log('house link: lead on %s: %s' % (name, 'ok' if res['ok'] else res.get('why', 'failed')))
+            w.send_text(json.dumps(res, separators=(',', ':')))
+            kick.set()
             continue
         later = []
         res = run_command(cmd, cfg, tok, http, later=later)
