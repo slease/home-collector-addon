@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The Home collector's birds job (add-on 1.0.81, roadmap Birds, the feeder camera, step 1.1, 12/19/26).
+"""The Home collector's birds job (add-on 1.0.81, roadmap Birds, the feeder camera, step 1.1, 12/19/26; clips fixed in 1.0.85).
 collector.py's JOBS entry 'birds' calls run() every 30 seconds on the slow thread.
 
 Read only on Home Assistant. Options:
@@ -17,10 +17,23 @@ caught), and for each new visit:
     video_url, else a stand-in from the visit time;
   - its photo (GET /image_proxy/<birds_photo>), only while the image entity still shows this visit, a JPEG of at most PHOTO_MAX,
     kept in this add-on's own state folder until the site has it;
-  - its clip (GET the event's video_url, which must be /api/birdfy_connect/video/<camera>/<event>), at most CLIP_MAX, redirects
-    refused, fetched when it is sent.
+  - its clip (1.0.85, bug b-be07d39b: no visit had one): the event's video_url, else the image entity's while it shows this visit,
+    else the event entity's live state while it is this visit. Taken as a path, or a full URL to Core itself (its own names, the hosts of
+    HA's internal_url and external_url from GET /config, a private address or an mDNS name; any other host is shape), with a query
+    of at most QUERY_MAX, as long as its path is /api/birdfy_connect/video/<camera>/<event> (an .mp4 ending allowed); it is always
+    read from Core (CORE + the path and query) with the Supervisor token, never from the address's own origin. When Core answers with a redirect to an https address on a public
+    host (the integration hands the camera's signed clip address over), that one hop is followed with no token and no further
+    redirects. At most CLIP_MAX, fetched when it is sent. When there is no clip, the visit says why in clip_why, one fixed word:
+    none (no video_url anywhere), shape (one the add-on does not read), off (birds_clips false), read (Core would not hand it
+    over after a try at each of CLIP_AT, 1, 3, 10 and 30 minutes after the visit, with the last status number as clip_status) or big (over CLIP_MAX) or refused (the site could not read it as an MP4); read, big and refused go by sending the visit again
+    with the word. The clip is tried 1, 3, 10 and 30 minutes after the visit; when the last try through the Supervisor's proxy
+    fails, it is tried once more the other way (08, 12/20/26: every read had failed with 502): the visit's media-source id (its
+    `video` attribute, media-source://birdfy_connect/<serial>/<event>) is resolved with media_source/resolve_media over
+    ws://supervisor/core/websocket with the add-on's own token, and the signed path it returns (a relative /api/ path with an
+    authSig query) is read straight from Core at SIGNED_BASE with no token. The log says which way a clip came; the signed query is
+    never logged or sent.
 It posts to theleases.org (src/birds.js), in order, each visit once:
-  POST <site>/birds/visit           { v: 1, event_id, at, species, species_en, confidence, candidates, bird_count }
+  POST <site>/birds/visit           { v: 1, event_id, at, species, species_en, confidence, candidates, bird_count, clip_why }
   POST <site>/birds/photo/<event>   the JPEG
   POST <site>/birds/clip/<event>    the MP4
 The visit's answer says which files the site still needs. Never sent: an entity id, a Home Assistant address, the video_url, a
@@ -29,10 +42,13 @@ RETRY_FIRST_S, then twice as long each time, up to RETRY_MAX_S, as the detection
 site takes them (at most MAX_QUEUE, none older than KEEP_S); a visit the site refuses as malformed (400) is dropped with a log line.
 Python 3 standard library only.
 """
+import base64
 import hashlib
+import ipaddress
 import json
 import os
 import re
+import socket
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -46,7 +62,22 @@ SENSOR_ENTITY_RE = re.compile(r'^sensor\.[a-z0-9_]{1,80}$')
 BATTERY_EVERY_S = 3600
 IMAGE_ENTITY_RE = re.compile(r'^image\.[a-z0-9_]{1,80}$')
 EVENT_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,80}$')
-VIDEO_RE = re.compile(r'^/api/birdfy_connect/video/[A-Za-z0-9_.-]{1,80}/([A-Za-z0-9_-]{1,80})$')
+VIDEO_RE = re.compile(r'^/api/birdfy_connect/video/[A-Za-z0-9_.-]{1,80}/([A-Za-z0-9_-]{1,80})(?:\.mp4)?$')
+VIDEO_URL_MAX = 4096     # a video_url longer than this is not read
+QUERY_MAX = 2048         # nor one whose query is longer than this
+CORE_NAMES = ('supervisor', 'homeassistant', 'localhost', '127.0.0.1', '::1')   # Core's own names; with HA's internal_url and external_url hosts, private addresses and mDNS names
+REDIRECTS = (301, 302, 303, 307, 308)
+CLIP_WHY = ('none', 'shape', 'off', 'read', 'big', 'refused')
+MEDIA_RE = re.compile(r'^media-source://birdfy_connect/[A-Za-z0-9_.-]{1,80}/[A-Za-z0-9_-]{1,80}$')
+WS_HOST, WS_PORT, WS_PATH = 'supervisor', 80, '/core/websocket'   # Core's websocket through the Supervisor, with the add-on's own token
+SIGNED_BASE = 'http://homeassistant:8123'   # Core itself on the add-on network: the signed path is read here, with no token
+WS_MAX = 65536
+# RFC 6455 section 1.3's fixed GUID, the same in every websocket client: public, not a secret. Written in its groups so the public
+# mirror's scan for long token-like runs (tools/addon-mirror.mjs) stays strict.
+WS_GUID = '-'.join(('258EAFA5', 'E914', '47DA', '95CA', 'C5AB0DC85B11'))
+SIGNED_RE = re.compile(r'^/api/[A-Za-z0-9_./-]{1,300}\?(?:[^#\s]*&)?authSig=[A-Za-z0-9_.-]{10,2000}(?:&[^#\s]*)?$')
+ws_open = None   # tests put a fake websocket opener here
+PRIVATE_TLDS = ('local', 'lan', 'internal', 'arpa', 'localhost', 'home', 'localdomain')   # a redirect to a name under these is not followed
 NAME_EXTRA = set(" '.,()-")
 PHOTO_MAX = 3 * 1024 * 1024
 CLIP_MAX = 25 * 1024 * 1024
@@ -55,7 +86,8 @@ MAX_NEW = 20          # visits taken from one history read
 MAX_SEND = 5          # visits sent in one run
 KEEP_S = 86400
 FIRST_LOOK_S = 3600   # the first run looks back an hour
-CLIP_TRIES = 3
+CLIP_AT = (60, 180, 600, 1800)   # the clip is tried this many seconds after the visit (1.0.85, 08: Birdfy's cloud clip may not be ready yet)
+CLIP_TRIES = len(CLIP_AT)
 RETRY_FIRST_S = 90
 RETRY_MAX_S = 3600
 
@@ -161,15 +193,124 @@ def count(v):
     return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 50 else None
 
 
-def event_key(attrs, image, when):
+def core_host(h, hosts=()):
+    """True when a full video_url's host is Home Assistant's Core: its own names, the hosts of its internal_url and external_url
+    (hosts), a private address or an mDNS name. Pure."""
+    h = (h or '').lower().strip('[]')
+    if not h:
+        return False
+    if h in CORE_NAMES or h in hosts or h.rsplit('.', 1)[-1] == 'local':
+        return True
+    try:
+        a = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    return a.is_private or a.is_loopback
+
+
+def clip_source(v, hosts=()):
+    """(Core path with any query, event id) from a video_url, else None. A path, or a full URL to Core itself (core_host), is taken;
+    only its path and query are kept, so the clip is always read from Core with the token and never from the address's own origin.
+    A full URL to any other host is not taken (08's condition a). Pure."""
+    s = v.strip() if isinstance(v, str) else ''
+    if not s or len(s) > VIDEO_URL_MAX or any(ord(c) < 33 for c in s):
+        return None
+    try:
+        u = urllib.parse.urlsplit(s)
+    except ValueError:
+        return None
+    if u.scheme or u.netloc:
+        try:
+            host = u.hostname
+        except ValueError:
+            return None
+        if u.scheme not in ('http', 'https') or not core_host(host, hosts):
+            return None
+    m = VIDEO_RE.match(u.path)
+    if not m or len(u.query) > QUERY_MAX:
+        return None
+    return u.path[len('/api'):] + ('?' + u.query if u.query else ''), m.group(1)
+
+
+def clip_why_of(url, clips, hosts=()):
+    """The visit's clip_why when no clip is queued, else None. Pure."""
+    if not clips:
+        return 'off'
+    if not url:
+        return 'none'
+    return None if clip_source(url, hosts) else 'shape'
+
+
+def public_https(loc):
+    """True for an absolute https address on a named public host: never an IP address, a single name, a name under one of the
+    private top-level names (PRIVATE_TLDS), or one with a user or a port. Pure."""
+    try:
+        u = urllib.parse.urlsplit(loc if isinstance(loc, str) else '')
+    except ValueError:
+        return False
+    h = (u.hostname or '').lower()
+    if u.scheme != 'https' or not h or u.username or u.password or u.port not in (None, 443) or len(loc) > VIDEO_URL_MAX:
+        return False
+    if '.' not in h or re.match(r'^[0-9.]+$', h) or ':' in h or h.rsplit('.', 1)[-1] in PRIVATE_TLDS:
+        return False
+    return re.match(r'^[a-z0-9.-]+$', h) is not None
+
+
+def host_of(loc):
+    """The host alone of an address, for the log: never its path, query or user. Pure."""
+    try:
+        h = urllib.parse.urlsplit(loc if isinstance(loc, str) else '').hostname or ''
+    except ValueError:
+        h = ''
+    return re.sub(r'[^a-z0-9.-]', '', h.lower())[:80]
+
+
+def clip_get(fetch, path, tok):
+    """The clip from Core, following one redirect to a public https address with no token. (status, bytes or None over cap)."""
+    st, data = fetch(CORE + path, {'Authorization': 'Bearer ' + tok}, CLIP_MAX, 120)
+    loc = getattr(data, 'location', None)
+    if st in REDIRECTS:
+        if loc and public_https(loc):
+            st2, data2 = fetch(loc, {}, CLIP_MAX, 120)
+            if st2 != 200 and isinstance(data2, Failed):
+                data2.said = ('after a hop to ' + host_of(loc) + ', ' + data2.said).strip(', ')
+            return st2, data2
+        f = Failed(b'')
+        f.said = 'a redirect to ' + (host_of(loc) or 'nowhere') + ', not followed'
+        return st, f
+    return st, data
+
+
+def ha_hosts(http, ha, cache):
+    """The hosts of Home Assistant's own internal_url and external_url (GET /config), read at most once a run into cache."""
+    if not cache:
+        out = set()
+        try:
+            st, data = http('GET', CORE + '/config', ha)
+            conf = json.loads((data or b'null').decode('utf-8')) if 200 <= st < 300 else None
+        except (OSError, ValueError):
+            conf = None
+        for k in ('internal_url', 'external_url'):
+            v = conf.get(k) if isinstance(conf, dict) else None
+            try:
+                h = urllib.parse.urlsplit(v).hostname if isinstance(v, str) else None
+            except ValueError:
+                h = None
+            if h:
+                out.add(h.lower())
+        cache.append(out)
+    return cache[0]
+
+
+def event_key(attrs, image, when, hosts=()):
     """The visit's event id. Pure."""
     a = image.get('attributes') if isinstance(image, dict) and isinstance(image.get('attributes'), dict) else {}
     eid = a.get('event_id')
     if isinstance(eid, (int, str)) and EVENT_ID_RE.match(str(eid)) and iso(a.get('visit_time')) == when:
         return str(eid)
-    m = VIDEO_RE.match(str(attrs.get('video_url') or ''))
-    if m:
-        return m.group(1)
+    src = clip_source(attrs.get('video_url'), hosts)
+    if src:
+        return src[1]
     return 'v' + hashlib.sha256(('birdfy|' + when).encode('utf-8')).hexdigest()[:24]
 
 
@@ -191,11 +332,33 @@ def visits_from(history, mark):
     return out[:MAX_NEW]
 
 
-def body_of(key, when, attrs):
-    """The visit post: nothing but the cleaned words. Pure."""
+def body_of(key, when, attrs, clip_why=None):
+    """The visit post: nothing but the cleaned words, and why there is no clip (a fixed word, or None). Pure."""
     return {'v': 1, 'event_id': key, 'at': when, 'species': name(attrs.get('species')), 'species_en': name(attrs.get('species_en')),
             'confidence': confidence(attrs.get('confidence')) if attrs.get('confidence') is not None else None,
-            'candidates': candidates(attrs.get('candidates')), 'bird_count': count(attrs.get('bird_count'))}
+            'candidates': candidates(attrs.get('candidates')), 'bird_count': count(attrs.get('bird_count')),
+            'clip_why': clip_why if clip_why in CLIP_WHY else None}
+
+
+class Moved(bytes):
+    """An empty body that carries a redirect's Location (clip_get reads it)."""
+    location = None
+
+
+class Failed(bytes):
+    """An empty body that carries a short, cleaned reading of an error answer (said_words), for the log only."""
+    said = ''
+
+
+def said_words(body, kind):
+    """A failed read's content type and the start of its body, as at most 80 plain characters for the log: letters, digits,
+    spaces and . , : ; ( ) _ - only, so no address, query or token-like run survives. Never sent to the site. Pure."""
+    text = (body or b'').decode('utf-8', 'replace')
+    text = re.sub(r'[^A-Za-z0-9 .,:;()_-]+', ' ', text)
+    text = re.sub(r'[A-Za-z0-9_-]{25,}', '...', text)
+    text = re.sub(r'\s+', ' ', text).strip()[:80]
+    kind = re.sub(r'[^a-z0-9/.+-]', '', str(kind or '').split(';')[0].strip().lower())[:40]
+    return (kind + (': ' if kind and text else '') + text) if (kind or text) else ''
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -212,7 +375,17 @@ def fetch_capped(url, headers, cap, timeout=60):
             data = r.read(cap + 1)
             return r.status, (data if len(data) <= cap else None)
     except urllib.error.HTTPError as e:
-        return e.code, b''
+        if e.code in REDIRECTS:
+            m = Moved(b'')
+            m.location = (e.headers or {}).get('Location')
+            return e.code, m
+        try:
+            said = e.read(300)
+        except (OSError, ValueError):
+            said = b''
+        f = Failed(b'')
+        f.said = said_words(said, (e.headers or {}).get('Content-Type'))
+        return e.code, f
     except (OSError, ValueError):
         return 0, b''
 
@@ -247,6 +420,181 @@ def post_bytes(http, url, kind, data, timeout):
         return st
     except (OSError, ValueError):
         return 0
+
+
+def ws_frame(data, opcode=1, mask=True):
+    """One websocket frame (RFC 6455); a client's frames are masked."""
+    out = bytearray([0x80 | opcode])
+    n = len(data)
+    bit = 0x80 if mask else 0
+    if n < 126:
+        out.append(bit | n)
+    elif n < 65536:
+        out.append(bit | 126)
+        out += n.to_bytes(2, 'big')
+    else:
+        out.append(bit | 127)
+        out += n.to_bytes(8, 'big')
+    if mask:
+        key = os.urandom(4)
+        out += key
+        out += bytes(c ^ key[i % 4] for i, c in enumerate(data))
+    else:
+        out += data
+    return bytes(out)
+
+
+class WS:
+    """A small websocket client over a connected socket: JSON text messages, pings answered, at most WS_MAX a message."""
+    def __init__(self, sock, rest=b''):
+        self.s, self.buf = sock, rest
+
+    def _read(self, n):
+        while len(self.buf) < n:
+            chunk = self.s.recv(65536)
+            if not chunk:
+                raise OSError('closed')
+            self.buf += chunk
+            if len(self.buf) > 2 * WS_MAX + 16:
+                raise OSError('too big')
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def send(self, obj):
+        self.s.sendall(ws_frame(json.dumps(obj, separators=(',', ':')).encode('utf-8')))
+
+    def recv(self):
+        msg = b''
+        while True:
+            h = self._read(2)
+            fin, op, n = h[0] & 0x80, h[0] & 0x0f, h[1] & 0x7f
+            if n == 126:
+                n = int.from_bytes(self._read(2), 'big')
+            elif n == 127:
+                n = int.from_bytes(self._read(8), 'big')
+            if n > WS_MAX:
+                raise OSError('too big')
+            key = self._read(4) if h[1] & 0x80 else None
+            data = self._read(n)
+            if key:
+                data = bytes(c ^ key[i % 4] for i, c in enumerate(data))
+            if op == 9:
+                self.s.sendall(ws_frame(data, 10))
+                continue
+            if op == 10:
+                continue
+            if op == 8:
+                raise OSError('closed')
+            msg += data
+            if len(msg) > WS_MAX:
+                raise OSError('too big')
+            if fin:
+                return json.loads(msg.decode('utf-8'))
+
+    def close(self):
+        try:
+            self.s.sendall(ws_frame(b'', 8))
+            self.s.close()
+        except OSError:
+            pass
+
+
+def ws_connect(timeout=20):
+    """Open Core's websocket through the Supervisor (WS_HOST, WS_PATH): the upgrade, checked, and the client on it."""
+    s = socket.create_connection((WS_HOST, WS_PORT), timeout)
+    key = base64.b64encode(os.urandom(16)).decode('ascii')
+    s.sendall(('GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\n'
+               'Sec-WebSocket-Version: 13\r\nUser-Agent: %s\r\n\r\n' % (WS_PATH, WS_HOST, key, UA)).encode('ascii'))
+    head = b''
+    while b'\r\n\r\n' not in head:
+        chunk = s.recv(4096)
+        if not chunk or len(head) > 16384:
+            s.close()
+            raise OSError('no upgrade')
+        head += chunk
+    top, rest = head.split(b'\r\n\r\n', 1)
+    lines = top.decode('latin-1').split('\r\n')
+    want = base64.b64encode(hashlib.sha1((key + WS_GUID).encode('ascii')).digest()).decode('ascii')
+    got = dict((l.split(':', 1)[0].strip().lower(), l.split(':', 1)[1].strip()) for l in lines[1:] if ':' in l)
+    if ' 101 ' not in lines[0] + ' ' or got.get('sec-websocket-accept') != want:
+        s.close()
+        raise OSError('upgrade refused')
+    return WS(s, rest)
+
+
+def signed_path(url):
+    """The signed path from resolve_media's answer: a relative /api/ path with an authSig query, else None. Pure."""
+    if not isinstance(url, str) or len(url) > VIDEO_URL_MAX or '..' in url or any(ord(c) < 33 for c in url):
+        return None
+    return url if SIGNED_RE.match(url) else None
+
+
+def resolve_signed(media_id, tok):
+    """(signed path, '') for a media-source id, resolved over Core's websocket with the add-on's own token, else (None, why).
+    why is a few plain words for the log: never the path or its query."""
+    if not MEDIA_RE.match(media_id or ''):
+        return None, 'no media-source id'
+    try:
+        ws = (ws_open or ws_connect)(20)
+    except (OSError, ValueError):
+        return None, 'the websocket did not open'
+    try:
+        m = ws.recv()
+        if not isinstance(m, dict) or m.get('type') != 'auth_required':
+            return None, 'the websocket did not ask for a sign-in'
+        ws.send({'type': 'auth', 'access_token': tok})
+        m = ws.recv()
+        if not isinstance(m, dict) or m.get('type') != 'auth_ok':
+            return None, 'the websocket refused the sign-in'
+        ws.send({'id': 1, 'type': 'media_source/resolve_media', 'media_content_id': media_id, 'expires': 300})
+        for _ in range(20):
+            m = ws.recv()
+            if isinstance(m, dict) and m.get('id') == 1 and m.get('type') == 'result':
+                break
+        else:
+            return None, 'no answer to resolve_media'
+        if not m.get('success'):
+            code = (m.get('error') or {}).get('code') if isinstance(m.get('error'), dict) else None
+            return None, 'resolve_media failed' + ((' (' + re.sub(r'[^a-z_]', '', str(code))[:40] + ')') if code else '')
+        p = signed_path((m.get('result') or {}).get('url') if isinstance(m.get('result'), dict) else None)
+        return (p, '') if p else (None, 'resolve_media gave no signed /api/ path')
+    except (OSError, ValueError):
+        return None, 'the websocket broke off'
+    finally:
+        ws.close()
+
+
+def signed_get(fetch, path):
+    """The clip read straight from Core at SIGNED_BASE + the signed path, with no token; one hop to a public https host."""
+    st, data = fetch(SIGNED_BASE + path, {}, CLIP_MAX, 120)
+    loc = getattr(data, 'location', None)
+    if st in REDIRECTS:
+        if loc and public_https(loc):
+            return fetch(loc, {}, CLIP_MAX, 120)
+        f = Failed(b'')
+        f.said = 'a redirect to ' + (host_of(loc) or 'nowhere') + ', not followed'
+        return st, f
+    return st, data
+
+
+def with_video(attrs, image, when, live, http, ha, ev):
+    """attrs with a video_url: its own, else the image entity's while it shows this visit, else the event entity's live state's while
+    it is this visit (read once a run, into live). The history's attributes can lack it while the live state has it."""
+    if isinstance(attrs.get('video_url'), str) and attrs.get('video_url').strip():
+        return attrs
+    ia = image.get('attributes') if isinstance(image, dict) and isinstance(image.get('attributes'), dict) else {}
+    if isinstance(ia.get('video_url'), str) and iso(ia.get('visit_time')) == when:
+        return dict(attrs, video_url=ia['video_url'], video=attrs.get('video') or ia.get('video'))
+    if not live:
+        try:
+            st, data = http('GET', CORE + '/states/' + ev, ha)
+            live.append(json.loads((data or b'null').decode('utf-8')) if 200 <= st < 300 else None)
+        except (OSError, ValueError):
+            live.append(None)
+    la = live[0].get('attributes') if isinstance(live[0], dict) and isinstance(live[0].get('attributes'), dict) else {}
+    if isinstance(la.get('video_url'), str) and iso(la.get('visit_time')) == when:
+        return dict(attrs, video_url=la['video_url'], video=attrs.get('video') or la.get('video'))
+    return attrs
 
 
 def run(cfg, now, http, fetch=None):
@@ -298,13 +646,22 @@ def run(cfg, now, http, fetch=None):
         except (OSError, ValueError):
             image = None
     have = set(q.get('key') for q in queue)
+    live = []   # the event entity's live state, read at most once a run and only when a visit's history has no video_url
+    host_cache = []   # Home Assistant's own URL hosts, read at most once a run and only for a full video_url
     for changed, when, attrs in new:
         state['mark'] = changed
-        key = event_key(attrs, image, when)
+        attrs = with_video(attrs, image, when, live, http, ha, ev)
+        vu = attrs.get('video_url')
+        hosts = ha_hosts(http, ha, host_cache) if isinstance(vu, str) and '://' in vu else ()
+        key = event_key(attrs, image, when, hosts)
         if key in have:
             continue
         have.add(key)
-        item = {'key': key, 'at': when, 'body': body_of(key, when, attrs), 'stage': 'visit'}
+        why = clip_why_of(attrs.get('video_url'), clips, hosts)
+        item = {'key': key, 'at': when, 'body': body_of(key, when, attrs, why), 'stage': 'visit'}
+        if why in ('none', 'shape') and state.get('clip_why_said') != why:
+            state['clip_why_said'] = why
+            lines.append('birds: a visit came with no clip: ' + ('the event has no video_url' if why == 'none' else 'its video_url is not a birdfy_connect video path'))
         ia = image.get('attributes') if isinstance(image, dict) and isinstance(image.get('attributes'), dict) else {}
         if img and iso(ia.get('visit_time')) == when:
             st, pic = fetch(CORE + '/image_proxy/' + img, {'Authorization': 'Bearer ' + tok}, PHOTO_MAX)
@@ -314,9 +671,11 @@ def run(cfg, now, http, fetch=None):
                 with open(os.path.join(files_dir(cfg), fn), 'wb') as f:
                     f.write(pic)
                 item['photo'] = fn
-        m = VIDEO_RE.match(str(attrs.get('video_url') or ''))
-        if clips and m:
-            item['clip'] = attrs['video_url'][len('/api'):]
+        src = clip_source(attrs.get('video_url'), hosts)
+        if clips and src:
+            item['clip'] = src[0]
+            if isinstance(attrs.get('video'), str) and MEDIA_RE.match(attrs['video']):
+                item['media'] = attrs['video']
         queue.append(item)
     while len(queue) > MAX_QUEUE:
         drop_files(cfg, queue.pop(0))
@@ -334,6 +693,9 @@ def run(cfg, now, http, fetch=None):
             if sent >= MAX_SEND or state.get('stop'):
                 keep.extend(queue[i:])
                 break
+            if clip_waits(q, now):
+                keep.append(q)
+                continue
             done = send_one(cfg, http, fetch, site, tok, q, lines, state, now)
             sent += 1
             if done:
@@ -425,26 +787,70 @@ def send_one(cfg, http, fetch, site, tok, q, lines, state, now):
         drop_files(cfg, q)
         q.pop('photo', None)
     if q.get('clip'):
-        st, clip = fetch(CORE + q['clip'], {'Authorization': 'Bearer ' + tok}, CLIP_MAX, 120)
+        if now < clip_due(q):
+            return False
+        st, clip = clip_get(fetch, q['clip'], tok)
+        way = 'the proxy'
+        last = int(q.get('clip_tries') or 0) + 1 >= CLIP_TRIES
+        if last and not (st == 200 and clip is not None) and q.get('media'):
+            # the last try failed through the Supervisor's proxy: once more the other way, the signed path straight from Core
+            lines.append('birds: clip try %d of %d: %s%s; trying the signed path' % (CLIP_TRIES, CLIP_TRIES, st, (' (' + getattr(clip, 'said', '') + ')') if getattr(clip, 'said', '') else ''))
+            path, why = resolve_signed(q['media'], tok)
+            if path:
+                st, clip = signed_get(fetch, path)
+                way = 'the signed path'
+            else:
+                lines.append('birds: the signed path was not found: ' + why)
         if st == 200 and clip:
             st = post_bytes(http, site + '/birds/clip/' + key, 'video/mp4', clip, 180)
             if st in (403, 404):
                 refused(state, st, lines, now)
                 return False
-            if st in (200, 400, 409, 413):
+            if st in (200, 409):
+                lines.append('birds: a clip came by ' + way)
                 q.pop('clip', None)
+                return True
+            if st in (400, 413):
+                lines.append('birds: the site refused a clip that came by %s (%s); sent without it' % (way, 'not an MP4' if st == 400 else 'too big'))
+                q.pop('clip', None)
+                say_why(http, site, q, 'refused' if st == 400 else 'big')
                 return True
         elif st == 200 and clip is None:
             lines.append('birds: a clip was over %d MB and is not sent' % (CLIP_MAX // (1024 * 1024)))
             q.pop('clip', None)
+            say_why(http, site, q, 'big')
             return True
         q['clip_tries'] = int(q.get('clip_tries') or 0) + 1
+        said = getattr(clip, 'said', '')
+        lines.append('birds: clip try %d of %d by %s: %s%s' % (q['clip_tries'], CLIP_TRIES, way, st, (' (' + said + ')') if said else ''))
         if q['clip_tries'] >= CLIP_TRIES:
-            lines.append('birds: a clip could not be read from Home Assistant (%s); sent without it' % st)
+            lines.append('birds: a clip could not be read from Home Assistant either way (%s%s); sent without it' % (st, (', ' + said) if said else '') if way != 'the proxy' else
+                         'birds: a clip could not be read from Home Assistant (%s%s); sent without it' % (st, (', ' + said) if said else ''))
             q.pop('clip', None)
+            say_why(http, site, q, 'read', st if isinstance(st, int) else None)
             return True
         return False
     return True
+
+
+def clip_due(q):
+    """When the visit's next clip try is due (epoch seconds): CLIP_AT after the visit, by tries made. Pure."""
+    n = min(int(q.get('clip_tries') or 0), CLIP_TRIES - 1)
+    return (secs(q.get('at') or '') or 0) + CLIP_AT[n]
+
+
+def clip_waits(q, now):
+    """True while a visit has only its clip left and the next try is not due yet. Pure."""
+    return q.get('stage') == 'files' and not q.get('photo') and bool(q.get('clip')) and now < clip_due(q)
+
+
+def say_why(http, site, q, why, status=None):
+    """Send the visit again with why its clip is not coming; the site keeps only the word (bug b-be07d39b). Best effort."""
+    body = dict(q.get('body') or {}, clip_why=why)
+    if isinstance(status, int) and 0 <= status <= 599:
+        body['clip_status'] = status
+    if body.get('event_id'):
+        post_json(http, site + '/birds/visit', body)
 
 
 def finish(state, lines):

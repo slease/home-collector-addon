@@ -28,7 +28,7 @@ import re
 import sys
 import time
 
-VERSION = '1.0.84'
+VERSION = '1.0.85'
 UA = 'lease-home-collector/growlight-1'
 CORE = 'http://supervisor/core/api'
 TIMEOUT = 10
