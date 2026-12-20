@@ -12,6 +12,9 @@ An action is refused whole, and nothing is asked of Lidarr for it, unless it is 
 kind ("artist" or "album"), mbid (a MusicBrainz id), term (short text, may be empty) and dry (true or false). An answer from the
 site with any other top-level field is refused whole too.
 
+  metadata profile (1.0.82, R-0684 1.1): GET /api/v1/metadataprofile, the one whose name is lidarr_metadata_name (default
+                 META_NAME, 04.40's read: profile 4 on ours), so EP, live, soundtrack and compilation asks are kept; with no profile
+                 of that name, the lidarr_metadata_profile number, and the dry run says so. An artist already in Lidarr keeps its own.
   artist {mbid}  GET /api/v1/artist/lookup?term=lidarr:<mbid>, the one result whose foreignArtistId is that id (else nothing is
                  added). Already in Lidarr (an id): "already in Lidarr". Else POST /api/v1/artist with the options' quality profile
                  (lidarr_profile, 4: the owner's lossless pick 11/20/26), metadata profile (lidarr_metadata_profile, 1) and root
@@ -51,6 +54,7 @@ FIELDS = ('id', 'kind', 'mbid', 'term', 'dry')
 KINDS = ('artist', 'album', 'artist_latest')   # artist_latest: a household request, the artist with its newest album (the owner, 11/28/26)
 MBID = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 ACTION_ID = re.compile(r'^la-\d{1,20}$')
+META_NAME = 'Albums, EPs, singles, live, soundtrack, compilation'   # 04.40's read 12/19/26: profile 4 on our Lidarr, 237 of 311 artists
 
 
 def _json(status, data):
@@ -110,6 +114,10 @@ class Lidarr:
         self.base, self.key, self.http = str(cfg.get('lidarr_url') or '').strip().rstrip('/'), str(cfg.get('lidarr_key') or '').strip(), http
         self.profile = _opt_int(cfg.get('lidarr_profile'), 4)
         self.meta = _opt_int(cfg.get('lidarr_metadata_profile'), 1)
+        # 1.0.82 (R-0684 1.1): the metadata profile is picked by its name, so an EP, live album, soundtrack or one-artist
+        # compilation asked for from the site is one Lidarr keeps. The number above is only the fallback when no profile has that name.
+        self.meta_name = str(cfg.get('lidarr_metadata_name') if cfg.get('lidarr_metadata_name') is not None else META_NAME).strip()
+        self._meta = None
         self.root_opt = str(cfg.get('lidarr_root') or '').strip()
 
     def call(self, method, path, body=None):
@@ -152,6 +160,16 @@ class Lidarr:
             return None, None
         return pick['path'], _text(pick.get('name'), 60) or 'the root folder'
 
+    def metadata(self):
+        """(id, name, by_name) of the metadata profile adds use: the one named meta_name (GET /api/v1/metadataprofile, read once a
+        pass), else the lidarr_metadata_profile number. by_name False says the fallback was used."""
+        if self._meta is None:
+            got = self.get('/api/v1/metadataprofile') if self.meta_name else None
+            want = self.meta_name.lower()
+            hit = next((p for p in got if isinstance(p, dict) and _int(p.get('id')) and _text(p.get('name'), 200).lower() == want), None) if isinstance(got, list) else None
+            self._meta = (hit['id'], 'metadata profile %d' % hit['id'], True) if hit else (self.meta, 'metadata profile %d' % self.meta, False)
+        return self._meta
+
     def profile_name(self):
         p = self.get('/api/v1/qualityprofile/%d' % self.profile)
         return _text(p.get('name'), 60) if isinstance(p, dict) and p.get('name') else 'profile %d' % self.profile
@@ -163,7 +181,7 @@ class Lidarr:
         opts = {'monitor': 'latest', 'searchForMissingAlbums': True} if latest else {'monitor': 'none', 'searchForMissingAlbums': False}
         if albums:
             opts['albumsToMonitor'] = list(albums)
-        a.update(qualityProfileId=self.profile, metadataProfileId=self.meta, rootFolderPath=path, monitored=True,
+        a.update(qualityProfileId=self.profile, metadataProfileId=self.metadata()[0], rootFolderPath=path, monitored=True,
                  monitorNewItems='none', addOptions=opts)
         return a
 
@@ -201,8 +219,10 @@ class Lidarr:
         if not path:
             return {'ok': False, 'dry': dry, 'message': 'Lidarr has no root folder to add to' + (' named in lidarr_root' if self.root_opt else '')}
         if dry:
-            return {'ok': True, 'dry': True, 'message': 'dry run: would add %s (%s, root folder %s)%s' % (
-                name, self.profile_name(), root_name, ', then search for it' if kind == 'album' else ', with its newest album, then search for it' if latest else ', with no album wanted yet')}
+            mid, mname, by_name = self.metadata()
+            return {'ok': True, 'dry': True, 'message': 'dry run: would add %s (%s, %s, root folder %s)%s' % (
+                name, self.profile_name(), mname if by_name else mname + ', none has the set name', root_name,
+                ', then search for it' if kind == 'album' else ', with its newest album, then search for it' if latest else ', with no album wanted yet')}
         if kind == 'artist':
             body = self.artist_fields(found, path, latest=latest)
             status, data = self.call('POST', '/api/v1/artist', body)
