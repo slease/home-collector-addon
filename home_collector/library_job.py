@@ -18,10 +18,11 @@ Read only. Plex answers only inside the house and only with the token, so the si
 Facts from the owner's server (11/5/26): albums carry no leafCount, so tracks are counted on the site; a missing viewCount is 0.
 
 Sent, per row, and nothing else (never the token, Plex's address, a file path, a part or a stream):
-  artists  key, name, sort, genres, added, plays, last
-  albums   key, artist_key, title, artist, year, genres, added, plays, last
+  artists  key, name, sort, genres, styles, moods, added, plays, last
+  albums   key, artist_key, title, artist, year, genres, styles, moods, added, plays, last
   tracks   key, album_key, artist_key, title, artist, disc, n, ms, added, plays, last, format, kbps, bytes
-  key ids are Plex ratingKeys (digits only); names plain text cut to 200 characters; genres the first 5 Genre tags; added and last
+  key ids are Plex ratingKeys (digits only); names plain text cut to 200 characters; genres the first 5 Genre tags; styles and moods (1.0.83, R-0747 1.1)
+  the first 12 Style and 20 Mood tag words, read by GET /library/metadata/<keys> TAG_BATCH keys a call (the lists leave them out); added and last
   Unix seconds (addedAt, lastViewedAt); plays viewCount (missing: 0); format Media[0].audioCodec; kbps Media[0].bitrate;
   bytes Media[0].Part[0].size (1.0.43, R-0512: the library's size on disk; the Part's file path is never read or sent).
 Option: music_library (default true; false turns the job off). Python 3 standard library only.
@@ -41,6 +42,9 @@ DAILY_S = 86400          # a full read at least this often, so play counts and r
 BACKOFF_S = 3600         # an older site (404) or a refused part (400, 413)
 MAX_BYTES = 20 * 1024 ** 3   # one track's file, 20 GB at most (the site's MAX_BYTES in src/music-library.js)
 KINDS = (('artists', 8), ('albums', 9), ('tracks', 10))
+TAG_BATCH = 40           # keys a styles-and-moods read asks for at once (1.0.83, R-0747 1.1)
+STYLES = 12              # styles kept a row (the site's LIB_LIMITS.styles)
+MOODS = 20               # moods kept a row (the site's LIB_LIMITS.moods)
 KEY_RE = re.compile(r'^[0-9]{1,12}$')
 FORMAT_RE = re.compile(r'^[a-z0-9]{1,12}$')
 MAX_TIME = 4102444800
@@ -72,13 +76,54 @@ def _int(v, lo, hi):
     return n if lo <= n <= hi else None
 
 
-def _genres(m):
+def _tags(m, field, cap):
+    """The first cap tag words of a Plex Genre, Style or Mood list, each cut to 40 letters. Only the tag word. Pure."""
     out = []
-    for g in m.get('Genre') if isinstance(m.get('Genre'), list) else []:
+    for g in m.get(field) if isinstance(m.get(field), list) else []:
         t = _text(g.get('tag') if isinstance(g, dict) else '', 40)
         if t and t not in out:
             out.append(t)
-    return out[:5]
+        if len(out) >= cap:
+            break
+    return out
+
+
+def _genres(m):
+    return _tags(m, 'Genre', 5)
+
+
+def add_tags(r, m):
+    """Styles and moods (1.0.83, R-0747 1.1) from one Plex Metadata row onto a shaped row; only the tag words. Pure."""
+    for f, src, cap in (('styles', 'Style', STYLES), ('moods', 'Mood', MOODS)):
+        t = _tags(m, src, cap)
+        if t:
+            r[f] = t
+        else:
+            r.pop(f, None)
+    return r
+
+
+def read_tags(http, purl, ptok, rows, sleep):
+    """Styles and moods for one page of artists or albums (1.0.83, R-0747 1.1): Plex's section lists leave them out, so one
+    GET /library/metadata/<k1,k2,...> per TAG_BATCH keys reads them, PLEX_GAP_S apart. A batch that fails leaves its rows without
+    them (the site keeps the read). Returns the number of calls made."""
+    calls = 0
+    for i in range(0, len(rows), TAG_BATCH):
+        batch = rows[i:i + TAG_BATCH]
+        sleep(PLEX_GAP_S)
+        st, box = _get(http, purl, ptok, '/library/metadata/' + ','.join(r['key'] for r in batch))
+        calls += 1
+        mc = box.get('MediaContainer') if isinstance(box, dict) else None
+        meta = mc.get('Metadata') if isinstance(mc, dict) and isinstance(mc.get('Metadata'), list) else []
+        by = {}
+        for m in meta:
+            k = _key(m.get('ratingKey')) if isinstance(m, dict) else None
+            if k:
+                by[k] = m
+        for r in batch:
+            if r['key'] in by:
+                add_tags(r, by[r['key']])
+    return calls
 
 
 def _common(m):
@@ -101,6 +146,7 @@ def shape(kind, m):
         g = _genres(m)
         if g:
             r['genres'] = g
+        add_tags(r, m)
     elif kind == 'albums':
         r = {'key': key, 'title': _text(m.get('title')) or 'Untitled'}
         for f, src in (('artist_key', 'parentRatingKey'),):
@@ -116,6 +162,7 @@ def shape(kind, m):
         g = _genres(m)
         if g:
             r['genres'] = g
+        add_tags(r, m)
     else:
         r = {'key': key, 'title': _text(m.get('title')) or 'Untitled'}
         for f, src in (('album_key', 'parentRatingKey'), ('artist_key', 'grandparentRatingKey')):
@@ -262,6 +309,8 @@ def run(cfg, now, http, clock=time.monotonic, sleep=time.sleep):
             if r and r['key'] not in seen:
                 seen.add(r['key'])
                 rows.append(r)
+        if kind != 'tracks' and rows:
+            read_tags(http, purl, ptok, rows, sleep)
         total = _int(mc.get('totalSize'), 0, 10 ** 8)
         end_of_section = len(meta) < PAGE or (total is not None and rd['start'] + len(meta) >= total)
         final = end_of_section and rd['sec'] == len(rd['sections']) - 1 and rd['kind'] == len(KINDS) - 1
