@@ -522,6 +522,15 @@ def ws_connect(timeout=20):
     return WS(s, rest)
 
 
+def cloud_link(url):
+    """The direct cloud address resolve_media can hand back (1.0.87, bug b-be07d39b, 04.30's finding: a signed https link to the mp4 on
+    the camera maker's cloud): an absolute https address on a named public host (public_https), no control characters or spaces,
+    at most VIDEO_URL_MAX, its query kept whole; else None. Pure. Never logged or sent."""
+    if not isinstance(url, str) or any(ord(c) < 33 or ord(c) == 127 for c in url) or '#' in url:
+        return None
+    return url if public_https(url) else None
+
+
 def signed_path(url):
     """The signed path from resolve_media's answer: a relative /api/ path with an authSig query, else None. Pure."""
     if not isinstance(url, str) or len(url) > VIDEO_URL_MAX or '..' in url or any(ord(c) < 33 for c in url):
@@ -532,6 +541,16 @@ def signed_path(url):
 def resolve_signed(media_id, tok):
     """(signed path, '') for a media-source id, resolved over Core's websocket with the add-on's own token, else (None, why).
     why is a few plain words for the log: never the path or its query."""
+    kind, val = resolve_clip(media_id, tok)
+    if kind == 'signed':
+        return val, ''
+    return None, ('resolve_media gave no signed /api/ path' if kind == 'cloud' else val)
+
+
+def resolve_clip(media_id, tok):
+    """What resolve_media gives for a media-source id over Core's websocket with the add-on's own token: ('cloud', a direct https
+    address, cloud_link), ('signed', a relative signed /api/ path, signed_path), or (None, why). why is a few plain words for the
+    log: never the address, the path or a query."""
     if not MEDIA_RE.match(media_id or ''):
         return None, 'no media-source id'
     try:
@@ -556,12 +575,30 @@ def resolve_signed(media_id, tok):
         if not m.get('success'):
             code = (m.get('error') or {}).get('code') if isinstance(m.get('error'), dict) else None
             return None, 'resolve_media failed' + ((' (' + re.sub(r'[^a-z_]', '', str(code))[:40] + ')') if code else '')
-        p = signed_path((m.get('result') or {}).get('url') if isinstance(m.get('result'), dict) else None)
-        return (p, '') if p else (None, 'resolve_media gave no signed /api/ path')
+        u = (m.get('result') or {}).get('url') if isinstance(m.get('result'), dict) else None
+        c = cloud_link(u)
+        if c:
+            return 'cloud', c
+        p = signed_path(u)
+        return ('signed', p) if p else (None, 'resolve_media gave no cloud link or signed /api/ path')
     except (OSError, ValueError):
         return None, 'the websocket broke off'
     finally:
         ws.close()
+
+
+def cloud_get(fetch, url):
+    """The clip read straight from the cloud link with no Home Assistant token (it is not Home Assistant's), at most CLIP_MAX, one hop
+    to another public https host and no further. (status, bytes or None over cap)."""
+    st, data = fetch(url, {}, CLIP_MAX, 120)
+    loc = getattr(data, 'location', None)
+    if st in REDIRECTS:
+        if loc and public_https(loc):
+            return fetch(loc, {}, CLIP_MAX, 120)
+        f = Failed(b'')
+        f.said = 'a redirect to ' + (host_of(loc) or 'nowhere') + ', not followed'
+        return st, f
+    return st, data
 
 
 def signed_get(fetch, path):
@@ -789,18 +826,35 @@ def send_one(cfg, http, fetch, site, tok, q, lines, state, now):
     if q.get('clip'):
         if now < clip_due(q):
             return False
-        st, clip = clip_get(fetch, q['clip'], tok)
-        way = 'the proxy'
-        last = int(q.get('clip_tries') or 0) + 1 >= CLIP_TRIES
-        if last and not (st == 200 and clip is not None) and q.get('media'):
-            # the last try failed through the Supervisor's proxy: once more the other way, the signed path straight from Core
-            lines.append('birds: clip try %d of %d: %s%s; trying the signed path' % (CLIP_TRIES, CLIP_TRIES, st, (' (' + getattr(clip, 'said', '') + ')') if getattr(clip, 'said', '') else ''))
-            path, why = resolve_signed(q['media'], tok)
-            if path:
-                st, clip = signed_get(fetch, path)
-                way = 'the signed path'
-            else:
-                lines.append('birds: the signed path was not found: ' + why)
+        # 1.0.87 (bug b-be07d39b): first the cloud link resolve_media hands back, read straight with no token (Home Assistant's own
+        # video view answers 502); then the Supervisor's proxy; on the last try the signed path straight from Core.
+        st, clip, way, kind, val = 0, None, None, None, None
+        if q.get('media'):
+            kind, val = resolve_clip(q['media'], tok)
+            if kind == 'cloud':
+                st, clip = cloud_get(fetch, val)
+                way = 'the cloud link'
+                if st != 200:
+                    lines.append('birds: the cloud link answered %s%s; trying the proxy' % (st, (' (' + getattr(clip, 'said', '') + ')') if getattr(clip, 'said', '') else ''))
+            elif kind is None and state.get('clip_resolve_said') != val:
+                state['clip_resolve_said'] = val
+                lines.append('birds: no cloud link for a clip: ' + val)
+        if st != 200:
+            st, clip = clip_get(fetch, q['clip'], tok)
+            way = 'the proxy'
+            last = int(q.get('clip_tries') or 0) + 1 >= CLIP_TRIES
+            if last and not (st == 200 and clip is not None) and q.get('media'):
+                # the last try failed through the Supervisor's proxy: once more the other way, the signed path straight from Core
+                lines.append('birds: clip try %d of %d: %s%s; trying the signed path' % (CLIP_TRIES, CLIP_TRIES, st, (' (' + getattr(clip, 'said', '') + ')') if getattr(clip, 'said', '') else ''))
+                if kind == 'signed':
+                    path, why = val, ''
+                else:
+                    path, why = (None, 'resolve_media gave a cloud link, not a signed path') if kind == 'cloud' else resolve_signed(q['media'], tok)
+                if path:
+                    st, clip = signed_get(fetch, path)
+                    way = 'the signed path'
+                else:
+                    lines.append('birds: the signed path was not found: ' + why)
         if st == 200 and clip:
             st = post_bytes(http, site + '/birds/clip/' + key, 'video/mp4', clip, 180)
             if st in (403, 404):
