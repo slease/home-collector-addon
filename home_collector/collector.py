@@ -42,10 +42,10 @@ KINDS = ('door', 'sensor', 'presence', 'battery', 'device_online', 'media', 'nas
          'porch_package')
 NUMERIC = ('sensor', 'battery', 'router_client', 'printer', 'water_heater', 'frigate')
 FRIGATE_UNITS = ('ms', '%')   # 1.0.46: a frigate reading in any other unit is not sent (the site refuses the whole push for one)   # printer: a toner or drum level, percent
-MAX_ITEMS = 200
+MAX_ITEMS = 400   # 1.0.86 (b-3cb6f405): was 200; the site takes 400 a push, and 4 lights were cut at 200
 
 
-VERSION = '1.0.85'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
+VERSION = '1.0.86'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
 
 
 def log(msg):
