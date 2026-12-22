@@ -1,5 +1,5 @@
 name: Home collector
-version: "1.0.87"
+version: "1.0.88"
 slug: home_collector
 description: Sends allowlisted Home Assistant states to theleases.org, and plays, pauses and skips on the Sonos speakers it is told to.
 url: https://theleases.org/
@@ -59,6 +59,9 @@ init: false
 # 1.0.81 (Birds 1.1): the birds job. Reads the history of the one event entity named in birds_event (Birdfy's bird visit) and the
 # one image entity in birds_photo, and the state of the one battery sensor in birds_battery, then GETs that visit's photo (image_proxy) and clip (birdfy_connect/video) from Core's API, and
 # posts each visit once to the site's birds routes. No new permission and no write to Home Assistant. Blank birds_event: off.
+# 1.0.88 (R-0758 1.2): the pc_room options. The add-on reads the lights and helpers they list from the same states read, and every
+# 5 seconds asks the site's command queue; each command is checked again and becomes one call to the one script in pc_room_script,
+# with action, value and entity. An entry of any other type turns the whole room off. Blank: off, and no call at all.
 homeassistant_api: true
 map:
   - media:ro
@@ -169,6 +172,19 @@ options:
   birds_photo: ""
   birds_clips: true
   birds_battery: ""
+  # 1.0.88 (R-0758 1.2): one room's lights and its PC's lights, for the site's page of that room. pc_room_pc_lights and pc_room_lights are
+  # light.* entities (at most 12 each, never a group), pc_room_look an input_select.*, pc_room_idle and pc_room_dimmed input_boolean.*,
+  # pc_room_idle_minutes an input_number.*, pc_room_last_active a sensor.* whose state is a time, and pc_room_script the one script.* that
+  # carries out every change. They are the whole list of what the page can reach. Any other type, such as a lock, a cover or a switch,
+  # turns the room off with a line in the Log. Blank keeps it off.
+  pc_room_pc_lights: []
+  pc_room_lights: []
+  pc_room_look: ""
+  pc_room_idle: ""
+  pc_room_idle_minutes: ""
+  pc_room_dimmed: ""
+  pc_room_last_active: ""
+  pc_room_script: ""
   # The Powerwall gateway's live readings (1.0.14, R-0416 5.2) are found by themselves: from Home Assistant's Tesla Powerwall
   # integration, or with none (1.0.15) from sensors named sensor.powerwall_* and sensor.tesla_* (REST sensors from a gateway app).
   # Only when the Log tab says a reading is ambiguous or missing, name its sensor here (an entity id, kept on this machine).
@@ -204,6 +220,16 @@ schema:
   birds_clips: bool?
   birds_battery: str?
   lan_prefix: str?
+  pc_room_pc_lights:
+    - str
+  pc_room_lights:
+    - str
+  pc_room_look: str?
+  pc_room_idle: str?
+  pc_room_idle_minutes: str?
+  pc_room_dimmed: str?
+  pc_room_last_active: str?
+  pc_room_script: str?
   power_exclude:
     - str
   power_estimated:

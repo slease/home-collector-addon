@@ -45,7 +45,7 @@ FRIGATE_UNITS = ('ms', '%')   # 1.0.46: a frigate reading in any other unit is n
 MAX_ITEMS = 400   # 1.0.86 (b-3cb6f405): was 200; the site takes 400 a push, and 4 lights were cut at 200
 
 
-VERSION = '1.0.87'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
+VERSION = '1.0.88'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
 
 
 def log(msg):
@@ -1465,8 +1465,28 @@ def watch_list(watch, states, opts, power_mod=None):
     return sorted(ids)[:MAX_WATCHING]
 
 
+def with_room(items, states, mod, room, now):
+    """The items with the pc room's after them (1.0.88, R-0758 1.2), or as they were when it is off or cannot be read. Never raises."""
+    if mod is None or not room:
+        return items
+    try:
+        return items + mod.items(states, room, now)
+    except Exception:
+        return items
+
+
+def refuses_room(code, ans):
+    """True when the site answered 400 naming the pc_room kind (1.0.88): a site from before it, or a reading it does not take. Pure."""
+    return code == 400 and isinstance(ans, dict) and 'pc_room' in str(ans.get('message', ''))
+
+
+ROOM_RETRY_S = 3600   # after the site refuses a pc room reading, the pushes go without the room this long
+
+
 def sig(it):
     """What was sent for one item: its state and value, and a light controller's state (1.0.63). Pure."""
+    if it.get('kind') == 'pc_room':   # 1.0.88: its color and looks too; the last active time alone is no change, it rides the heartbeat
+        return (it.get('state'), it.get('value'), it.get('rgb'), it.get('color'), it.get('options'), it.get('name'))
     return (it.get('state'), it.get('value'), led_sig(it.get('led')))
 
 
@@ -1536,6 +1556,7 @@ JOBS = [
     {'name': 'rating', 'module': 'rating_job', 'needs': ('push_url', 'plex_url', 'plex_token'), 'every': 60},   # 1.0.69 (R-0015 2.3): each person's stars from the Movie Log to their own Plex rating, one way, through the owner's Plex Home switch (a person's token used once, never kept); plex_ratings: false turns it off
     {'name': 'trim', 'module': 'trim_job', 'needs': ('push_url',), 'every': 5, 'tick': True},   # Trim Lights' controls (1.0.65, R-0645 2.4): the site's command queue every 5 s, only when a led_controller entity has a script; each command checked again, one script.turn_on on that controller's own script, its state read back
     {'name': 'growlight', 'module': 'growlight_job', 'needs': ('push_url',), 'every': 5, 'tick': True},   # the Plants page's grow-light switch (1.0.73, R-0633 2.5): the site's command queue (device plants) every 5 s, only when the plant labels found a grow light; each command checked against this job's own allowlist of plant lights, one switch or light turn_on or turn_off, its state read back
+    {'name': 'pcroom', 'module': 'pc_room_job', 'needs': ('push_url', 'pc_room_script'), 'every': 5, 'tick': True},   # one room's lights and PC lights (1.0.88, R-0758 1.2): the site's command queue every 5 s, on the job's own thread; each command checked against the pc_room options, one call to the one listed script
     {'name': 'queue', 'module': 'queue_job', 'needs': ('push_url',), 'every': 60},   # read only: the Sonarr and Radarr download queues, a row per title with percent done, posted when it changes (1.0.25, R-0484 3.1); skips an app whose options are blank
 ]
 # Every job's run ends in one outcome line (1.0.20, R-0451 1.3): "job <name>: ok ..." with the counts the job put in
@@ -1710,6 +1731,11 @@ def main():
     send_version, behind_said = True, None   # 1.0.29: the version rides every push unless an older site refused it
     send_reported = True   # 1.0.34: last_reported rides sensor and battery items unless the site refused it (until restart)
     power_mod = load_job({'module': 'power_job'})
+    room_mod, room, room_off_until = load_job({'module': 'pc_room_job'}), None, 0.0   # 1.0.88 (R-0758 1.2): the pc_room_* options, checked once here
+    if room_mod is not None:
+        room, room_line = room_mod.read_option(opts)
+        if room_line:
+            log(room_line)
     start_house_link(opts, tok)
     while True:
         try:
@@ -1777,6 +1803,8 @@ def main():
                 for it in items:
                     if it.get('kind') == 'led_controller' and whosts.get(it.get('id')):
                         it['led'] = led_fill(it.get('led'), wled_looks_for(whosts[it['id']], time.monotonic()))
+            if time.monotonic() >= room_off_until:
+                items = with_room(items, states, room_mod, room, time.time())
             pre = items
             items, fcut = fit_items(items, allow)   # b-ce837a13: the filler lights give way, never a listed or labeled item
             if fcut != fit_said and fcut:
@@ -1808,6 +1836,11 @@ def main():
                     log('the site does not take room thermometers yet; pushes go without the room_temp mark until the add-on restarts')
                     send_rooms = False
                     send = [{k: v for k, v in it.items() if not (k == 'role' and v == 'room_temp')} for it in send]
+                    code, ans = push(url, payload(send, 'heartbeat' if due else 'change', wl, send_version, send_reported, send_plants, send_irrigation, send_bins))
+                if any(it.get('kind') == 'pc_room' for it in send) and refuses_room(code, ans):   # only this room's readings wait; every other item goes
+                    log('the site did not take the pc room (%s); pushes go without it for an hour' % str(ans.get('message', ''))[:120])
+                    room_off_until = time.monotonic() + ROOM_RETRY_S
+                    send = [it for it in send if it.get('kind') != 'pc_room']
                     code, ans = push(url, payload(send, 'heartbeat' if due else 'change', wl, send_version, send_reported, send_plants, send_irrigation, send_bins))
                 if send_leds and refuses_leds(code, ans):   # a site from before 1.0.63 (a rollback)
                     log('the site does not take light controllers yet; pushes go without them until the add-on restarts')
