@@ -7,7 +7,7 @@ no stored token). collector.py's JOBS entry 'rating' calls run() every minute wh
   POST <site>/plex/ratings/done   { v: 1, results: [{ id, ok, error? }] }
 
 A send is refused whole, and nothing is asked of Plex for it, unless it is exactly those six fields: id ("pr-<digits>-<digits>"),
-account_id (a whole number), owner (true or false), tmdb_id (a whole number or null), title (short text) and rating (2 to 10, or
+account_id (a whole number), owner (true or false), tmdb_id (a whole number or null), title (short text) and rating (1 to 10, half a star to five, or
 -1 to clear). An answer from the site with any other top-level field is refused whole too.
 
 For each send:
@@ -76,7 +76,7 @@ def check_send(a):
     acc, rating, tmdb = _int(a['account_id']), _int(a['rating']), a['tmdb_id']
     if acc is None or acc < 0 or not isinstance(a['owner'], bool):
         return None
-    if rating is None or not (rating == -1 or 2 <= rating <= 10):
+    if rating is None or not (rating == -1 or 1 <= rating <= 10):
         return None
     if tmdb is not None and (_int(tmdb) is None or tmdb <= 0):
         return None
