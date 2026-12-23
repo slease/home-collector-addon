@@ -28,7 +28,7 @@ import re
 import sys
 import time
 
-VERSION = '1.0.88'
+VERSION = '1.0.89'
 UA = 'lease-home-collector/growlight-1'
 CORE = 'http://supervisor/core/api'
 TIMEOUT = 10
@@ -39,7 +39,7 @@ ALLOW_EVERY_S = 300     # how often the allowlist is read again from Home Assist
 FIELDS = {'id', 'device', 'entity', 'kind', 'value', 'section'}
 ID_RE = re.compile(r'^dc-\d{19}$')
 LIGHT_RE = re.compile(r'^(switch|light)\.[a-z0-9_]{1,80}$')
-WHY = ('bad_command', 'not_listed', 'no_script', 'ha_unreachable', 'ha_refused', 'not_changed', 'busy')   # the site's WHY (src/device-queue.js)
+WHY = ('bad_command', 'not_listed', 'no_script', 'ha_unreachable', 'ha_refused', 'not_changed', 'busy', 'cannot_tell')   # the site's WHY (src/device-queue.js)
 
 
 def token():

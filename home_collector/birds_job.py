@@ -88,6 +88,10 @@ KEEP_S = 86400
 FIRST_LOOK_S = 3600   # the first run looks back an hour
 CLIP_AT = (60, 180, 600, 1800)   # the clip is tried this many seconds after the visit (1.0.85, 08: Birdfy's cloud clip may not be ready yet)
 CLIP_TRIES = len(CLIP_AT)
+# 1.0.89 (bug b-11375af9): a clip whose last early try was answered 404 is asked for again, this many seconds after the visit, while the
+# visit is still kept (KEEP_S). The site has its reason by then and is not told again; a clip that comes late clears it.
+CLIP_LATE = (2 * 3600, 4 * 3600, 8 * 3600, 16 * 3600, 23 * 3600)
+MAX_LATE = 1          # late tries in one run, after the newer visits have gone
 RETRY_FIRST_S = 90
 RETRY_MAX_S = 3600
 
@@ -725,22 +729,18 @@ def run(cfg, now, http, fetch=None):
     # ---- send
     sent = 0
     if queue and now >= float(state.get('off_until') or 0):
-        keep = []
-        for i, q in enumerate(queue):
-            if sent >= MAX_SEND or state.get('stop'):
-                keep.extend(queue[i:])
-                break
-            if clip_waits(q, now):
-                keep.append(q)
+        gone, late = [], 0
+        for q in sorted(queue, key=is_late):   # late clips after every newer visit, one a run
+            if sent >= MAX_SEND or state.get('stop') or clip_waits(q, now) or (is_late(q) and late >= MAX_LATE):
                 continue
+            late += is_late(q)
             done = send_one(cfg, http, fetch, site, tok, q, lines, state, now)
             sent += 1
             if done:
                 drop_files(cfg, q)
-            else:
-                keep.append(q)
+                gone.append(id(q))
         state.pop('stop', None)
-        queue = keep
+        queue = [q for q in queue if id(q) not in gone]
         cfg['outcome'] = 'sent %d, waiting %d' % (sent, len(queue))
     state['queue'] = queue
     return finish(state, lines)
@@ -842,10 +842,10 @@ def send_one(cfg, http, fetch, site, tok, q, lines, state, now):
         if st != 200:
             st, clip = clip_get(fetch, q['clip'], tok)
             way = 'the proxy'
-            last = int(q.get('clip_tries') or 0) + 1 >= CLIP_TRIES
+            last = int(q.get('clip_tries') or 0) + 1 >= CLIP_TRIES   # every late try too
             if last and not (st == 200 and clip is not None) and q.get('media'):
                 # the last try failed through the Supervisor's proxy: once more the other way, the signed path straight from Core
-                lines.append('birds: clip try %d of %d: %s%s; trying the signed path' % (CLIP_TRIES, CLIP_TRIES, st, (' (' + getattr(clip, 'said', '') + ')') if getattr(clip, 'said', '') else ''))
+                lines.append('birds: clip %s: %s%s; trying the signed path' % (try_words(int(q.get('clip_tries') or 0) + 1), st, (' (' + getattr(clip, 'said', '') + ')') if getattr(clip, 'said', '') else ''))
                 if kind == 'signed':
                     path, why = val, ''
                 else:
@@ -876,8 +876,18 @@ def send_one(cfg, http, fetch, site, tok, q, lines, state, now):
             return True
         q['clip_tries'] = int(q.get('clip_tries') or 0) + 1
         said = getattr(clip, 'said', '')
-        lines.append('birds: clip try %d of %d by %s: %s%s' % (q['clip_tries'], CLIP_TRIES, way, st, (' (' + said + ')') if said else ''))
+        lines.append('birds: clip %s by %s: %s%s' % (try_words(q['clip_tries']), way, st, (' (' + said + ')') if said else ''))
         if q['clip_tries'] >= CLIP_TRIES:
+            late = q['clip_tries'] - CLIP_TRIES
+            if st == 404 and late < len(CLIP_LATE):
+                if not late:
+                    lines.append('birds: a clip was not there yet (404); trying again %d times over the visit\'s first day' % len(CLIP_LATE))
+                    say_why(http, site, q, 'read', 404)
+                return False
+            if late:   # the site already has the reason
+                lines.append('birds: a clip never came after %d late tries; sent without it' % late)
+                q.pop('clip', None)
+                return True
             lines.append('birds: a clip could not be read from Home Assistant either way (%s%s); sent without it' % (st, (', ' + said) if said else '') if way != 'the proxy' else
                          'birds: a clip could not be read from Home Assistant (%s%s); sent without it' % (st, (', ' + said) if said else ''))
             q.pop('clip', None)
@@ -888,9 +898,19 @@ def send_one(cfg, http, fetch, site, tok, q, lines, state, now):
 
 
 def clip_due(q):
-    """When the visit's next clip try is due (epoch seconds): CLIP_AT after the visit, by tries made. Pure."""
-    n = min(int(q.get('clip_tries') or 0), CLIP_TRIES - 1)
-    return (secs(q.get('at') or '') or 0) + CLIP_AT[n]
+    """When the visit's next clip try is due (epoch seconds): CLIP_AT, then CLIP_LATE, after the visit, by tries made. Pure."""
+    at = CLIP_AT + CLIP_LATE
+    return (secs(q.get('at') or '') or 0) + at[min(int(q.get('clip_tries') or 0), len(at) - 1)]
+
+
+def is_late(q):
+    """True for a visit whose early clip tries are used up. Pure."""
+    return int(q.get('clip_tries') or 0) >= CLIP_TRIES
+
+
+def try_words(n):
+    """"try 2 of 4", then "late try 1 of 5". Pure."""
+    return 'try %d of %d' % (n, CLIP_TRIES) if n <= CLIP_TRIES else 'late try %d of %d' % (n - CLIP_TRIES, len(CLIP_LATE))
 
 
 def clip_waits(q, now):

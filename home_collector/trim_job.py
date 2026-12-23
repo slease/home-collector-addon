@@ -40,7 +40,7 @@ SECTION_RE = re.compile(r'^[a-z0-9_]{1,30}$')
 HHMM_RE = re.compile(r'^([01][0-9]|2[0-3]):[0-5][0-9]$')
 KINDS = ('power', 'look', 'back_to_schedule', 'brightness', 'effect', 'color', 'section', 'section_look', 'schedule', 'off_time', 'holidays')
 EFFECTS = ('Solid', 'Breathe', 'Chase', 'Twinkle', 'Rainbow', 'Fireworks')   # the site's EFFECTS (src/trim-lights.js)
-WHY = ('bad_command', 'not_listed', 'no_script', 'ha_unreachable', 'ha_refused', 'not_changed', 'busy')   # the site's WHY (src/device-queue.js)
+WHY = ('bad_command', 'not_listed', 'no_script', 'ha_unreachable', 'ha_refused', 'not_changed', 'busy', 'cannot_tell')   # the site's WHY (src/device-queue.js)
 
 
 def token():

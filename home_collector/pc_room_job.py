@@ -23,11 +23,16 @@ value and, for a light, entity.
 The work runs on its own thread, one batch at a time and one command at a time in the order the site gave them, so a look that takes
 several seconds, a timeout or a bad answer never holds back or stops another job. Nothing is kept or tried again: the site hands a
 command out once and only within 60 seconds of the tap, and one not started START_S after it was asked for is answered busy, not run.
-After a batch the states are read once and go back as `room` with the last answer, so the page shows what Home Assistant reads.
+After a batch the lights are read back (READBACKS: at 1.5, 3, 5 and 8 seconds, stopping as soon as every change shows), since the
+script can stop itself and still answer success (1.0.89). A change is done only when it can be seen: the state for power and idle, the
+number for minutes and brightness, the hue for a color (a light shifts the numbers it is given), the look's own name for a look. One
+that reads just as before is not_changed. One that cannot be read (the light is not answering, reports no color, or the look already
+had that name and no light moved) is cannot_tell. Never done on a guess. The last reading goes back as `room` with the last answer.
 
 What leaves this machine: the items above, a command's id, ok and a why code from WHY. Never the token or an address.
 Python 3 standard library only.
 """
+import colorsys
 import json
 import os
 import re
@@ -35,7 +40,7 @@ import threading
 import time
 from datetime import datetime, timezone
 
-VERSION = '1.0.88'
+VERSION = '1.0.89'
 UA = 'lease-home-collector/pcroom-1'
 CORE = 'http://supervisor/core/api'
 KIND = 'pc_room'
@@ -44,14 +49,14 @@ TIMEOUT = 10
 SCRIPT_TIMEOUT = 25     # a look takes about 8 seconds
 MAX_COMMANDS = 10
 START_S = 30            # a command not started this long after it was asked for is not run
-READBACK_S = 1.5
+READBACKS = (1.5, 1.5, 2, 3)   # waits between read-backs, 8 seconds in all: a PC light can take several to report
 QUIET_S = 60            # after the site refuses, wait this long before asking again
 LIGHTS_MAX = 12
 OPTIONS_MAX, OPTION_LEN = 60, 40
 IDLE = (1, 29)
 FIELDS = {'id', 'device', 'entity', 'kind', 'value', 'section'}
 ID_RE = re.compile(r'^dc-\d{19}$')
-WHY = ('bad_command', 'not_listed', 'no_script', 'ha_unreachable', 'ha_refused', 'not_changed', 'busy')   # the site's WHY (src/device-queue.js)
+WHY = ('bad_command', 'not_listed', 'no_script', 'ha_unreachable', 'ha_refused', 'not_changed', 'busy', 'cannot_tell')   # the site's WHY (src/device-queue.js)
 COLOR_MODES = ('hs', 'xy', 'rgb', 'rgbw', 'rgbww')
 # option -> (role, the one entity type it may be)
 ONE = {'pc_room_look': ('look', 'input_select'), 'pc_room_idle': ('idle_dim', 'input_boolean'), 'pc_room_idle_minutes': ('idle_minutes', 'input_number'),
@@ -251,80 +256,161 @@ def get_json(url, tok, http):
     return json.loads(data.decode('utf-8')) if status == 200 else None
 
 
-def now_ok(var, ent, tok, http):
-    """Whether Home Assistant can do it right now: None, or a why code. The light is there, takes color when asked for one, and the look
-    is on the list this moment."""
+def now_ok(var, ent, role, tok, http):
+    """(why, state): whether Home Assistant can do it right now. The light is there, a room light takes color when asked for one, and the
+    look is on the list this moment. A PC light is not asked about color: while it runs an effect Home Assistant lists it as taking none,
+    and the script turns the effect off first (1.0.89)."""
     try:
         s = get_json(CORE + '/states/' + ent, tok, http)
     except Exception:
-        return 'busy'
+        return 'busy', None
     if not isinstance(s, dict) or s.get('state') in (None, 'unavailable'):
-        return 'ha_unreachable'
+        return 'ha_unreachable', None
     a = s.get('attributes') or {}
-    if var['action'] == 'color' and takes_color(a) is False:
-        return 'bad_command'
+    if var['action'] == 'color' and role == 'room_light' and takes_color(a) is False:
+        return 'bad_command', None
     if var['action'] == 'look' and var['value'] not in look_options(a):
-        return 'bad_command'
-    return None
+        return 'bad_command', None
+    return None, s
 
 
 def call_script(room, var, tok, http):
-    """The one call this job can make. None, or a why code. Never tried again."""
+    """The one call this job can make. None, or a why code; no answer in time is cannot_tell, for the read-back to settle. Never tried
+    again."""
     try:
         status, _ = http('POST', CORE + '/services/script/' + room['script'], {'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json'},
                          json.dumps(var).encode('utf-8'), SCRIPT_TIMEOUT)
     except Exception:
-        return 'busy'   # no answer in time: it may still finish, and the next reading shows it
+        return 'cannot_tell'
     return None if 200 <= status < 300 else 'no_script' if status == 404 else 'ha_refused'
 
 
-def settled(var, s):
-    """Whether the state Home Assistant reads now fits what was asked: None, or a why code. Only what can be told for certain. Pure."""
+def _rgb(s):
+    v = (s.get('attributes') or {}).get('rgb_color') if isinstance(s, dict) else None
+    return [int(x) for x in v] if isinstance(v, (list, tuple)) and len(v) == 3 and all(isinstance(x, (int, float)) and 0 <= x <= 255 for x in v) else None
+
+
+def _pct(s):
+    b = (s.get('attributes') or {}).get('brightness') if isinstance(s, dict) else None
+    return max(1, int(round(b * 100 / 255))) if isinstance(b, (int, float)) and not isinstance(b, bool) and 0 <= b <= 255 else None
+
+
+def color_gap(a, b):
+    """(hue, strength) apart, each 0 the same to 1 opposite, brightness aside. A light answers with its own numbers for the same color
+    (asked 0,200,200 it reported 56,255,254), so the three numbers are never compared. Pure."""
+    (h1, s1, _), (h2, s2, _) = colorsys.rgb_to_hsv(*[x / 255.0 for x in a]), colorsys.rgb_to_hsv(*[x / 255.0 for x in b])
+    turn = abs(h1 - h2)
+    return min(turn, 1 - turn) * 2 * min(s1, s2), abs(s1 - s2) * 0.5
+
+
+HUE_NEAR, STRENGTH_NEAR = 0.05, 0.16   # this close is the color asked for; red and orange are 0.13 apart in hue
+
+
+def light_mark(states):
+    """What the room's lights show, to see whether a look moved any of them. Pure."""
+    return {e: (s.get('state'), _pct(s), _rgb(s), (s.get('attributes') or {}).get('effect')) for e, s in states.items()}
+
+
+def settled(var, was, s, moved=False):
+    """What the read-back says of one change: None (seen), not_changed (reads just as before), or cannot_tell. was, s: the entity before
+    and now. moved: for a look, whether any of the room's lights changed. Pure."""
     st = s.get('state') if isinstance(s, dict) else None
-    if st in (None, 'unavailable'):
-        return 'ha_unreachable'
+    if st in (None, 'unavailable', 'unknown'):
+        return 'cannot_tell'
     a, v = var['action'], var['value']
     if a in ('power', 'idle'):
         return None if st == v else 'not_changed'
-    if a in ('brightness', 'color'):
-        return None if st == 'on' else 'not_changed'
     if a == 'idle_minutes':
         return None if whole(st) == v else 'not_changed'
-    return None
+    if a == 'look':
+        if st != v:
+            return 'not_changed'
+        return None if (was or {}).get('state') != v or moved else 'cannot_tell'
+    if st != 'on':
+        return 'not_changed'
+    if a == 'brightness':
+        now, old = _pct(s), _pct(was)
+        if now is None:
+            return 'cannot_tell'
+        if abs(now - v) <= 3:
+            return None
+        return 'not_changed' if now == old else 'cannot_tell'
+    now, old = _rgb(s), _rgb(was)
+    if now is None:
+        return 'cannot_tell'
+    hue, strength = color_gap(now, v)
+    if hue <= HUE_NEAR and strength <= STRENGTH_NEAR:
+        return None
+    if old is not None and now != old and max(hue, strength) < max(color_gap(old, v)) * 0.5:   # most of the way there: as near as this light gets
+        return None
+    return 'not_changed' if now == old else 'cannot_tell'
+
+
+def read_all(tok, http):
+    try:
+        got = get_json(CORE + '/states', tok, http)
+    except Exception:
+        return None
+    return got if isinstance(got, list) else None
 
 
 def carry(cmds, room, tok, http, asked, clock=time.time, sleep=time.sleep):
     """Carry the commands out in order, one at a time. Returns the results to post. asked: when the site was asked."""
-    results, ran = [], []
+    results, ran, lights = [], [], {e for e, r in room['roles'].items() if r in ('pc_zone', 'room_light')}
+
+    def ours(states):
+        return {s['entity_id']: s for s in states or [] if isinstance(s, dict) and s.get('entity_id') in room['roles']}
+
     for c in cmds[:MAX_COMMANDS]:
         cid = c.get('id') if isinstance(c, dict) and isinstance(c.get('id'), str) and ID_RE.match(c['id']) else None
         if not cid:
             continue   # not answerable: the site closes it
+        was, mark = None, None
         var, why = check_command(c, room)
         if not why and clock() - asked > START_S:
             why = 'busy'
-        why = why or now_ok(var, c['entity'], tok, http) or call_script(room, var, tok, http)
+        if not why:
+            why, was = now_ok(var, c['entity'], room['roles'][c['entity']], tok, http)
+        if not why and var['action'] == 'look':
+            mark = light_mark({e: s for e, s in ours(read_all(tok, http)).items() if e in lights})
+        if not why:
+            why = call_script(room, var, tok, http)
         r = {'id': cid, 'ok': not why}
         if why:
             r['why'] = why
-        else:
-            ran.append((c['entity'], var, r))
+        if why in (None, 'cannot_tell') and was is not None:
+            for x in ran:   # a later change to the same thing, or a look over the lights, replaces what this one can be judged by
+                if x['ent'] == c['entity'] or (var['action'] == 'look' and x['ent'] in lights):
+                    x['by'] = r
+            ran.append({'ent': c['entity'], 'var': var, 'r': r, 'was': was, 'mark': mark, 'by': None})
         results.append(r)
     if not ran:
         return results
-    sleep(READBACK_S)
-    try:
-        states = get_json(CORE + '/states', tok, http)
-    except Exception:
-        states = None
-    if not isinstance(states, list):
-        return results
-    by = {s.get('entity_id'): s for s in states if isinstance(s, dict)}
-    last = {ent: r['id'] for ent, _, r in ran}
-    for ent, var, r in ran:
-        why = settled(var, by.get(ent)) if last[ent] == r['id'] else None   # an earlier change to the same light was replaced, not lost
+    states = None
+    for wait in READBACKS:
+        sleep(wait)
+        got = read_all(tok, http)
+        if got is None:
+            continue
+        states, by = got, ours(got)
+        for x in ran:
+            moved = x['mark'] is not None and light_mark({e: s for e, s in by.items() if e in lights}) != x['mark']
+            x['why'] = settled(x['var'], x['was'], by.get(x['ent']), moved)
+        if not any(x['why'] for x in ran if not x['by']):
+            break
+
+    def put(r, why):
+        r['ok'] = not why
+        r.pop('why', None)
         if why:
-            r['ok'], r['why'] = False, why
+            r['why'] = why
+
+    for x in ran:
+        if not x['by']:
+            put(x['r'], x.get('why') if states is not None else 'cannot_tell')
+    for x in reversed(ran):
+        if x['by']:
+            put(x['r'], None if x['by']['ok'] else 'cannot_tell')
     back = [it for it in items(states, room, clock()) if it['role'] != 'last_active']
     if back:
         results[-1]['room'] = back
@@ -356,7 +442,10 @@ def batch(site, room, tok, http, clock=time.time, sleep=time.sleep):
 
         st = post(results)
         if st == 400 and any('room' in r for r in results):   # the reading was refused, not the answers: send those alone
-            st = post([{k: v for k, v in r.items() if k != 'room'} for r in results])
+            results = [{k: v for k, v in r.items() if k != 'room'} for r in results]
+            st = post(results)
+        if st == 400 and any(r.get('why') == 'cannot_tell' for r in results):   # a site from before 1.0.89 does not know the word
+            st = post([dict(r, why='busy') if r.get('why') == 'cannot_tell' else r for r in results])
         return 'pc room: %d commands, %d done, site answered %d' % (len(results), sum(1 for r in results if r['ok']), st)
     except Exception as e:
         return 'pc room: a change was not finished (%s)' % type(e).__name__

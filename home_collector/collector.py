@@ -45,7 +45,7 @@ FRIGATE_UNITS = ('ms', '%')   # 1.0.46: a frigate reading in any other unit is n
 MAX_ITEMS = 400   # 1.0.86 (b-3cb6f405): was 200; the site takes 400 a push, and 4 lights were cut at 200
 
 
-VERSION = '1.0.88'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
+VERSION = '1.0.89'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
 
 
 def log(msg):
@@ -1477,7 +1477,8 @@ def with_room(items, states, mod, room, now):
 
 def refuses_room(code, ans):
     """True when the site answered 400 naming the pc_room kind (1.0.88): a site from before it, or a reading it does not take. Pure."""
-    return code == 400 and isinstance(ans, dict) and 'pc_room' in str(ans.get('message', ''))
+    msg = str(ans.get('message', '')) if isinstance(ans, dict) else ''
+    return code == 400 and ('pc_room' in msg or 'unknown field "color"' in msg)   # 1.0.89 (b-78be2991): only this kind sends color, and a site from before it names the field
 
 
 ROOM_RETRY_S = 3600   # after the site refuses a pc room reading, the pushes go without the room this long
