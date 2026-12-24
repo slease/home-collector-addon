@@ -39,13 +39,17 @@ KINDS = ('door', 'sensor', 'presence', 'battery', 'device_online', 'media', 'nas
          # site's device queue (device plants), checked against the job's own allowlist of plant-labelled lights; never any other switch.
          # 1.0.68 (R-0320 6.6): Home Assistant's package-on-porch switch (input_boolean.package_on_porch), on, off or unknown and
          # when it changed, nothing else; the site takes it only while cameras are allowed on Site Status
-         'porch_package')
+         'porch_package',
+         # 1.0.93 (R-0320 6.10): a camera's description, the one sentence Home Assistant wrote into a text helper, for the site's
+         # Camera Log. camera_text.py cleans it first and holds back a line with a name, a number or a plate; only the entities the
+         # options list with this kind, and the site takes it only from the helpers it knows, while cameras are allowed there
+         'camera_text')
 NUMERIC = ('sensor', 'battery', 'router_client', 'printer', 'water_heater', 'frigate')
 FRIGATE_UNITS = ('ms', '%')   # 1.0.46: a frigate reading in any other unit is not sent (the site refuses the whole push for one)   # printer: a toner or drum level, percent
 MAX_ITEMS = 400   # 1.0.86 (b-3cb6f405): was 200; the site takes 400 a push, and 4 lights were cut at 200
 
 
-VERSION = '1.0.91'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
+VERSION = '1.0.93'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
 
 
 def log(msg):
@@ -1317,6 +1321,11 @@ def items_from_states(states, allow, areas=None, siblings=None, now=None, plants
         s = by_id.get(eid)
         if s is None:
             continue
+        if kind == 'camera_text':   # 1.0.93: the cleaned line (or its held or failed mark) and when it changed; no name, nothing else
+            line, at = camera_line(s.get('state')), str(s.get('last_changed') or '')
+            if line and at:
+                out.append({'kind': kind, 'id': eid, 'at': at, 'state': line})
+            continue
         attrs = s.get('attributes') if isinstance(s.get('attributes'), dict) else {}
         pm = (plants or {}).get(eid) if kind == 'plant' else None
         if kind == 'plant' and not pm:
@@ -1418,6 +1427,34 @@ def refuses_porch(code, ans):
     """True when the site answered 400 naming the porch_package kind (1.0.68): a site from before it, or cameras not allowed on
     Site Status. Pure."""
     return code == 400 and isinstance(ans, dict) and 'porch_package' in str(ans.get('message', ''))
+
+
+_CAMERA_TEXT = []   # camera_text.py once loaded; [None] when it is not there
+
+
+def camera_line(state):
+    """A camera helper's state cleaned by camera_text.py (1.0.93), or None for nothing to send. With that file missing or failing the
+    text stays in the house. The text is never logged."""
+    if not _CAMERA_TEXT:
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location('camera_text', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'camera_text.py'))
+            m = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(m)
+            _CAMERA_TEXT.append(m)
+        except Exception as e:
+            log('camera descriptions: camera_text.py did not load (%s); none are sent' % type(e).__name__)
+            _CAMERA_TEXT.append(None)
+    try:
+        return _CAMERA_TEXT[0].clean(state) if _CAMERA_TEXT[0] else None
+    except Exception:
+        return None
+
+
+def refuses_camera_text(code, ans):
+    """True when the site answered 400 naming the camera_text kind (1.0.93): a site from before it, cameras not allowed on Site
+    Status, or a helper the site does not know. Pure."""
+    return code == 400 and isinstance(ans, dict) and 'camera_text' in str(ans.get('message', ''))
 
 
 def refuses_bins(code, ans):
@@ -1721,6 +1758,7 @@ def main():
     send_cut = True   # 1.0.80 (bug b-8004a702): the cut count rides each heartbeat unless an older site refused it (until restart)
     rlabeled, rooms_at, rooms_said, send_rooms = None, None, None, True   # 1.0.79: the room_temp label (room thermometers, for Comfort)
     send_porch = True   # 1.0.68 (R-0320 6.6): the package-on-porch switch rides every push unless the site refused it (until restart)
+    send_ctext = True   # 1.0.93 (R-0320 6.10): the cameras' descriptions ride every push unless the site refused them (until restart)
     send_leds = True   # 1.0.63 (R-0645 2.4): light controllers ride every push unless an older site refused the kind (until restart)
     led_entries = [e for e in (opts.get('entities') or []) if isinstance(e, dict) and e.get('kind') == 'led_controller' and isinstance(e.get('entity'), str)]
     wled_at, wled_said, fit_said = None, None, 0   # 1.0.76: each controller's WLED address (hourly) and the filler lights left out
@@ -1794,6 +1832,8 @@ def main():
                 items = [it for it in items if it.get('kind') != 'led_controller']
             if not send_porch:
                 items = [it for it in items if it.get('kind') != 'porch_package']
+            if not send_ctext:
+                items = [it for it in items if it.get('kind') != 'camera_text']
             if led_entries and send_leds:   # 1.0.76 (R-0645 2.10): each look's real colors and effect from the controller itself
                 if wled_at is None or time.monotonic() - wled_at >= WLED_EVERY_S:
                     whosts, wled_at = wled_hosts(tok, led_entries), time.monotonic()
@@ -1852,6 +1892,11 @@ def main():
                     log('the site does not take the package-on-porch switch; pushes go without it until the add-on restarts')
                     send_porch = False
                     send = [it for it in send if it.get('kind') != 'porch_package']
+                    code, ans = push(url, payload(send, 'heartbeat' if due else 'change', wl, send_version, send_reported, send_plants, send_irrigation, send_bins))
+                if send_ctext and refuses_camera_text(code, ans):   # a site from before 1.0.93, cameras off, or a helper it does not know
+                    log('the site does not take the camera descriptions; pushes go without them until the add-on restarts')
+                    send_ctext = False
+                    send = [it for it in send if it.get('kind') != 'camera_text']
                     code, ans = push(url, payload(send, 'heartbeat' if due else 'change', wl, send_version, send_reported, send_plants, send_irrigation, send_bins))
                 if send_reported and refuses_reported(code, ans):   # a site from before 1.0.34 (a rollback): every push would be refused
                     log('the site does not take last_reported yet; pushes go without it until the add-on restarts')
