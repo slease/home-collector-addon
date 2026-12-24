@@ -49,7 +49,7 @@ FRIGATE_UNITS = ('ms', '%')   # 1.0.46: a frigate reading in any other unit is n
 MAX_ITEMS = 400   # 1.0.86 (b-3cb6f405): was 200; the site takes 400 a push, and 4 lights were cut at 200
 
 
-VERSION = '1.0.93'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
+VERSION = '1.0.95'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
 
 
 def log(msg):
@@ -1595,6 +1595,7 @@ JOBS = [
     {'name': 'trim', 'module': 'trim_job', 'needs': ('push_url',), 'every': 5, 'tick': True},   # Trim Lights' controls (1.0.65, R-0645 2.4): the site's command queue every 5 s, only when a led_controller entity has a script; each command checked again, one script.turn_on on that controller's own script, its state read back
     {'name': 'growlight', 'module': 'growlight_job', 'needs': ('push_url',), 'every': 5, 'tick': True},   # the Plants page's grow-light switch (1.0.73, R-0633 2.5): the site's command queue (device plants) every 5 s, only when the plant labels found a grow light; each command checked against this job's own allowlist of plant lights, one switch or light turn_on or turn_off, its state read back
     {'name': 'pcroom', 'module': 'pc_room_job', 'needs': ('push_url', 'pc_room_script'), 'every': 5, 'tick': True},   # one room's lights and PC lights (1.0.88, R-0758 1.2): the site's command queue every 5 s, on the job's own thread; each command checked against the pc_room options, one call to the one listed script
+    {'name': 'halog', 'module': 'halog_job', 'needs': ('push_url',), 'every': 60},   # Home Assistant's own list of warnings and errors, cleaned here (1.0.95, R-0624 1.1): does and reads nothing until the owner allows it on the site (HALOG below), then hourly, posted only when the site asks
     {'name': 'queue', 'module': 'queue_job', 'needs': ('push_url',), 'every': 60},   # read only: the Sonarr and Radarr download queues, a row per title with percent done, posted when it changes (1.0.25, R-0484 3.1); skips an app whose options are blank
 ]
 # Every job's run ends in one outcome line (1.0.20, R-0451 1.3): "job <name>: ok ..." with the counts the job put in
@@ -1686,6 +1687,20 @@ def _outcome(j, ok, text, now=None):
     return None
 
 
+# What the site last said about the Home Assistant log (1.0.95, R-0624 1.1): None until its heartbeat answer says, which reads and
+# sends nothing. Replaced whole, never changed in place: the job reads it on another thread.
+HALOG = [None]
+
+
+def hear_halog(ans):
+    """Keep the site's word from a push's answer: { halog: { on, ask? } }. An answer without it changes nothing."""
+    h = ans.get('halog') if isinstance(ans, dict) else None
+    if not isinstance(h, dict) or not isinstance(h.get('on'), bool):
+        return
+    ask = h.get('ask')
+    HALOG[0] = dict({'on': h['on']}, **({'ask': ask} if h['on'] and isinstance(ask, str) and re.match(r'^[0-9]{10,16}$', ask) else {}))
+
+
 def run_jobs(opts, ran, mods, now_mono, state_dir=None, only_tick=False, only_slow=False):
     """Run each due job once; a failing job is logged and tried again at its next interval. only_tick: only the jobs marked
     'tick' (the power job's live watts, 1.0.12), run between polls so they keep their own pace whatever poll_seconds is.
@@ -1720,7 +1735,7 @@ def run_jobs(opts, ran, mods, now_mono, state_dir=None, only_tick=False, only_sl
             st = {}
         except ValueError:
             st, note = {}, 'its saved state was not readable, so it started fresh'
-        cfg = dict(opts, state=st, fresh=fresh, state_dir=d)   # state_dir (1.0.75): where readnow.json is, for the jobs that read Read Plex now's asks
+        cfg = dict(opts, state=st, fresh=fresh, state_dir=d, halog=HALOG[0])   # state_dir (1.0.75): where readnow.json is, for the jobs that read Read Plex now's asks
         try:
             new = m.run(cfg, time.time(), http)
             if isinstance(new, dict):
@@ -1914,6 +1929,7 @@ def main():
                     line, behind_said = behind_line(ans, behind_said)
                     if line:
                         log(line)
+                    hear_halog(ans)   # 1.0.95 (R-0624)
                     for ent, day in pickup_writes(ans.get('pickups') if isinstance(ans, dict) else None, states):   # 1.0.77 (R-0631)
                         log('next pickup: %s set to %s' % (ent, day) if set_pickup(tok, ent, day) else 'next pickup: could not set %s' % ent)
                     for ent, want in school_writes(ans.get('school') if isinstance(ans, dict) else None, states, school_helpers(opts)):   # 1.0.80 (b-88d3bf73)

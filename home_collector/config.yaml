@@ -1,5 +1,5 @@
 name: Home collector
-version: "1.0.93"
+version: "1.0.95"
 slug: home_collector
 description: Sends allowlisted Home Assistant states to theleases.org, and plays, pauses and skips on the Sonos speakers it is told to.
 url: https://theleases.org/
@@ -62,6 +62,9 @@ init: false
 # 1.0.88 (R-0758 1.2): the pc_room options. The add-on reads the lights and helpers they list from the same states read, and every
 # 5 seconds asks the site's command queue; each command is checked again and becomes one call to the one script in pc_room_script,
 # with action, value and entity. An entry of any other type turns the whole room off. Blank: off, and no call at all.
+# 1.0.95 (R-0624 1.1): Home Assistant's own list of warnings and errors (the websocket command system_log/list, through the same
+# Supervisor access), only while the owner allows the log on the site. Each line is cleaned here, and dropped whole when it could hold
+# an address, a sign-in or a code; the raw log file is never opened. No new permission and no new option.
 homeassistant_api: true
 map:
   - media:ro
