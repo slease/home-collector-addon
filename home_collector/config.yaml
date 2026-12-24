@@ -1,5 +1,5 @@
 name: Home collector
-version: "1.0.96"
+version: "1.0.97"
 slug: home_collector
 description: Sends allowlisted Home Assistant states to theleases.org, and plays, pauses and skips on the Sonos speakers it is told to.
 url: https://theleases.org/
@@ -65,6 +65,9 @@ init: false
 # 1.0.95 (R-0624 1.1): Home Assistant's own list of warnings and errors (the websocket command system_log/list, through the same
 # Supervisor access), only while the owner allows the log on the site. Each line is cleaned here, and dropped whole when it could hold
 # an address, a sign-in or a code; the raw log file is never opened. No new permission and no new option.
+# 1.0.97 (R-0568 5.10): the grabs job, for the site's own book downloads. It calls one more house address, sab_url (SABnzbd: add a
+# file, read the queue and history, remove one of its own failed or unfinished jobs), and reads one finished EPUB of at most 50 MB
+# under books_drop_dir in the media folder, still read only. Blank options: off.
 homeassistant_api: true
 map:
   - media:ro
@@ -109,6 +112,14 @@ options:
   # 1.0.48 (R-0568 2.3): where the NAS books share appears inside the add-on (Home Assistant's Network Storage, Media, named books,
   # shows as /media/books). A Bookshelf path under bookshelf_root is read here instead, read only, for Send to Kobo. Blank: off.
   kobo_books_dir: "/media/books"
+  # 1.0.97 (R-0568 5.10): the site's own book downloads. All five, or the job does nothing. sab_url is SABnzbd's address on the house
+  # network; sab_key its full API key (Config, General), pasted here only and sent only to sab_url; sab_books_category a category
+  # used for nothing else; sab_books_root that category's folder as SABnzbd names it; books_drop_dir the same folder in here.
+  sab_url: ""
+  sab_key: ""
+  sab_books_category: ""
+  sab_books_root: ""
+  books_drop_dir: ""
   # 1.0.51 (R-0479 1.1): Lidarr for the site's music page, read only (every call a GET). Blank skips it. The key is Lidarr's
   # Settings, General, API Key, pasted here only; it stays on this machine and is never sent or logged.
   lidarr_url: ""
@@ -259,6 +270,11 @@ schema:
   bookshelf_metadata_profile: int(1,)?
   bookshelf_root: str?
   kobo_books_dir: str?
+  sab_url: str?
+  sab_key: password?
+  sab_books_category: str?
+  sab_books_root: str?
+  books_drop_dir: str?
   poster_player: str?
   plex_account_id: str?
   powerwall_house: str?
