@@ -1,5 +1,5 @@
 name: Home collector
-version: "1.0.97"
+version: "1.0.98"
 slug: home_collector
 description: Sends allowlisted Home Assistant states to theleases.org, and plays, pauses and skips on the Sonos speakers it is told to.
 url: https://theleases.org/
@@ -150,6 +150,7 @@ options:
   # clear of an unrated movie on the owner's own account, written to the Log tab only. Needs plex_url and plex_token.
   plex_check: true
   plex_ratings: true
+  music_stars: true
   # 1.0.20 (R-0453): the wake-up routine's helpers, posted when one changes: its stage (an input_text), whether it runs (an
   # input_boolean) and, optionally, when its log line (an input_text) changed, never its words. 1.0.30: named here, blank is off.
   wake_up: true
@@ -223,6 +224,7 @@ schema:
   music_library: bool?
   plex_check: bool?
   plex_ratings: bool?
+  music_stars: bool?
   wake_up: bool?
   wake_stage: str?
   wake_active: str?

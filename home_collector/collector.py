@@ -49,7 +49,7 @@ FRIGATE_UNITS = ('ms', '%')   # 1.0.46: a frigate reading in any other unit is n
 MAX_ITEMS = 400   # 1.0.86 (b-3cb6f405): was 200; the site takes 400 a push, and 4 lights were cut at 200
 
 
-VERSION = '1.0.97'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
+VERSION = '1.0.98'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
 
 
 def log(msg):
@@ -1593,6 +1593,7 @@ JOBS = [
     {'name': 'lidarr', 'module': 'lidarr_job', 'needs': ('push_url', 'lidarr_url', 'lidarr_key'), 'every': 300},   # read only: Lidarr's artists, wanted albums and queue, posted at most hourly by lidarr_job.py itself (1.0.51, R-0479 1.1); every call a GET
     {'name': 'plexcheck', 'module': 'plexcheck_job', 'needs': ('plex_url', 'plex_token'), 'every': 3600},   # once (1.0.62, R-0015 2.2): Plex Home users and PINs from plex.tv, one rate and clear on the owner's own account, to the Log tab only; plex_check: false turns it off
     {'name': 'rating', 'module': 'rating_job', 'needs': ('push_url', 'plex_url', 'plex_token'), 'every': 60},   # 1.0.69 (R-0015 2.3): each person's stars from the Movie Log to their own Plex rating, one way, through the owner's Plex Home switch (a person's token used once, never kept); plex_ratings: false turns it off
+    {'name': 'musicstars', 'module': 'music_stars_job', 'needs': ('push_url', 'plex_url', 'plex_token'), 'every': 60},   # 1.0.98 (R-0738 1.2): hearts and album stars, both ways with each person's own Plex; only item numbers, stars and set times leave the house; music_stars: false turns it off
     {'name': 'trim', 'module': 'trim_job', 'needs': ('push_url',), 'every': 5, 'tick': True},   # Trim Lights' controls (1.0.65, R-0645 2.4): the site's command queue every 5 s, only when a led_controller entity has a script; each command checked again, one script.turn_on on that controller's own script, its state read back
     {'name': 'growlight', 'module': 'growlight_job', 'needs': ('push_url',), 'every': 5, 'tick': True},   # the Plants page's grow-light switch (1.0.73, R-0633 2.5): the site's command queue (device plants) every 5 s, only when the plant labels found a grow light; each command checked against this job's own allowlist of plant lights, one switch or light turn_on or turn_off, its state read back
     {'name': 'pcroom', 'module': 'pc_room_job', 'needs': ('push_url', 'pc_room_script'), 'every': 5, 'tick': True},   # one room's lights and PC lights (1.0.88, R-0758 1.2): the site's command queue every 5 s, on the job's own thread; each command checked against the pc_room options, one call to the one listed script
