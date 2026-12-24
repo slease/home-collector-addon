@@ -1,4 +1,4 @@
-"""The camera descriptions' cleaner (add-on 1.0.93). Home Assistant writes one sentence for a camera into a text helper, such as
+"""The camera descriptions' cleaner (since add-on 1.0.93). Home Assistant writes one sentence for a camera into a text helper, such as
 "8:56 PM: A person in a red jacket is at the door." The sentence comes from an AI model, so it is treated as untrusted text: this
 file decides whether a line may leave the house, and the site checks it again on arrival with the same rules (its own copy) and
 more. The rules and the test cases are kept equal to the site's by a test.
@@ -8,7 +8,8 @@ clean(state) answers one of:
   "H:MM AM: <sentence>"         a clean line: markup and links stripped, plain ASCII
   "H:MM AM: [failed]"           Home Assistant said the description failed
   "H:MM AM: [held]", "[held]"   the line was dropped: it had a number of three digits or more, something shaped like a plate, a word
-                                that says who someone is, a name (any capitalized word that is not on the short list), or no time.
+                                that says who someone is ("neighbor's" passes only right before a place, such as a driveway), a name
+                                (any capitalized word that is not on the short list), or no time.
                                 Only this mark leaves the house, so the site can count it; the text never does and is never logged.
 Python 3 standard library only.
 """
@@ -25,7 +26,7 @@ STARTERS = frozenset((
     'driveway yard lawn garage street sidewalk empty clear quiet parked dark darkness night nighttime daytime daylight snow rain '
     'fog wet sunny shadow shadows white black gray grey silver red blue green brown tan orange yellow gold young older tall small '
     'large wearing holding carrying standing walking nothing none unknown unclear image camera view scene glare lights holiday '
-    'decorations'
+    'decorations smiling bearded long curly partially distant pizza'
 ).split())
 CAPS = frozenset((
     'suv suvs ev evs atv rv ups usps fedex dhl amazon prime ontrac walmart kroger doordash instacart uber tesla ford chevy '
@@ -34,7 +35,7 @@ CAPS = frozenset((
     'usa texas'
 ).split())
 RULES = {
-    'IDENTITY': r'\b(?:homeowners?|house ?owners?|owners?|residents?|occupants?|tenants?|neighbou?rs?|family members?|household|the family|husband|wife|spouse|sons?|daughters?|mother|father|mom|mommy|mum|dad|daddy|parents?|brother|sister|siblings?|grand(?:ma|pa|mother|father|parents?|son|daughter|child|children|kids?)|aunt|uncle|cousin|nephew|niece|babysitter|nanny|boyfriend|girlfriend|landlord|named|name ?tag|(?:is|was|as|be|appears|looks like|same|a) (?:known|familiar)|recogni[sz]\w*|identified|identifies|same (?:person|man|woman|child|boy|girl|individual|visitor|driver)|lives? (?:here|there|at))\b',
+    'IDENTITY': r'\b(?:homeowners?|house ?owners?|owners?|residents?|occupants?|tenants?|neighbou?r(?!(?:\x27s|s\x27) (?:driveway|house|garage|yard|fence|lawn|porch|car port)\b)s?|family members?|household|the family|husband|wife|spouse|sons?|daughters?|mother|father|mom|mommy|mum|dad|daddy|parents?|brother|sister|siblings?|grand(?:ma|pa|mother|father|parents?|son|daughter|child|children|kids?)|aunt|uncle|cousin|nephew|niece|babysitter|nanny|boyfriend|girlfriend|landlord|named|name ?tag|(?:is|was|as|be|appears|looks like|same|a) (?:known|familiar)|recogni[sz]\w*|identified|identifies|same (?:person|man|woman|child|boy|girl|individual|visitor|driver)|lives? (?:here|there|at))\b',
     'FAILED': r'\b(?:description|analysis|request) failed\b|\bno description\b',
     'DIGITS': r'\d[\s,./-]*\d[\s,./-]*\d',
     'SPELLED': r'\b[A-Z0-9]\b(?:[ ,.-]+\b[A-Z0-9]\b){2,}',
