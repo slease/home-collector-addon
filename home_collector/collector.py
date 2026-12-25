@@ -49,7 +49,7 @@ FRIGATE_UNITS = ('ms', '%')   # 1.0.46: a frigate reading in any other unit is n
 MAX_ITEMS = 400   # 1.0.86 (b-3cb6f405): was 200; the site takes 400 a push, and 4 lights were cut at 200
 
 
-VERSION = '1.0.98'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
+VERSION = '1.0.99'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
 
 
 def log(msg):
@@ -1578,6 +1578,7 @@ JOBS = [
     {'name': 'movies', 'module': 'movies_job', 'needs': ('radarr_url', 'radarr_key', 'plex_url', 'plex_token'), 'every': 300},   # actions and (1.0.13) TV plays every 5 minutes; movies_job.py sends the library at most hourly itself (R-0378)
     {'name': 'streams', 'module': 'streams_job', 'needs': ('plex_url', 'plex_token'), 'every': 15, 'tick': True},   # read only: what Plex is streaming, sampled every 15 s on the fast path (1.0.27, R-0484 3.6; each minute on the slow thread before), posted on any change and every minute while one plays, else every 5 (R-0407)
     {'name': 'tv', 'module': 'tv_job', 'needs': ('sonarr_url', 'sonarr_key'), 'every': 300},   # read only: Sonarr's shows, first-time imports and calendar, posted at most hourly by tv_job.py itself (R-0412)
+    {'name': 'shows', 'module': 'show_add', 'needs': ('push_url', 'sonarr_url', 'sonarr_key'), 'every': 300},   # the household's show asks go to Sonarr (R-0717 2.1): a read-only check first, then the asked seasons on, read back; never a delete, never anything off
     {'name': 'power', 'module': 'power_job', 'needs': ('push_url',), 'every': 5, 'tick': True},   # read only: every power and energy sensor, sampled each minute, posted as 5-minute buckets (R-0416), and live watts with the Powerwall gateway's readings every 5 s (1.0.14; 10 s in 1.0.12; only when changed, at least every 60 s); all_power: false turns it off
     {'name': 'motion', 'module': 'motion_job', 'needs': ('push_url',), 'every': 5, 'tick': True},   # read only: the motion sensors and each motion automation's timer (timer.*_motion_off), every 5 s when changed, at least every 60 s (1.0.19, R-0448); all_motion: false turns it off
     {'name': 'detect', 'module': 'detect_job', 'needs': ('push_url',), 'every': 5, 'tick': True},   # read only: the detection sensors the detections option lists, state and last_changed only, every 5 s when changed, open ones at least every 60 s (1.0.50, R-0320 6.5); an empty list sends nothing

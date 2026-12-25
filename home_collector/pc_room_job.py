@@ -40,7 +40,7 @@ import threading
 import time
 from datetime import datetime, timezone
 
-VERSION = '1.0.98'
+VERSION = '1.0.99'
 UA = 'lease-home-collector/pcroom-1'
 CORE = 'http://supervisor/core/api'
 KIND = 'pc_room'
@@ -336,6 +336,9 @@ def settled(var, was, s, moved=False):
             return None
         return 'not_changed' if now == old else 'cannot_tell'
     now, old = _rgb(s), _rgb(was)
+    fx = (s.get('attributes') or {}).get('effect')
+    if fx and fx == ((was or {}).get('attributes') or {}).get('effect') and takes_color(s.get('attributes') or {}) is False:
+        return 'not_changed'   # the effect it had still runs, so the color was not set, whatever color it reports (b-4c6b6e21)
     if now is None:
         return 'cannot_tell'
     hue, strength = color_gap(now, v)

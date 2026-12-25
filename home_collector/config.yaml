@@ -1,5 +1,5 @@
 name: Home collector
-version: "1.0.98"
+version: "1.0.99"
 slug: home_collector
 description: Sends allowlisted Home Assistant states to theleases.org, and plays, pauses and skips on the Sonos speakers it is told to.
 url: https://theleases.org/
@@ -102,6 +102,10 @@ options:
   plex_token: ""
   sonarr_url: ""
   sonarr_key: ""
+  # R-0717 2.1: a show asked for on the site is added with this quality profile (its name) and root folder (its path), both as Sonarr lists them.
+  # Blank: the one most of the shows already there use. A name Sonarr does not list, or a tie, adds nothing and the Log says why.
+  sonarr_profile: ""
+  sonarr_root: ""
   # 1.0.41 (R-0568 0.2): Bookshelf (a Readarr fork, Readarr v1 API) for the site's books, read only, and the owner's adds. Blank skips
   # it. The profile and metadata profile are Bookshelf's ids (1: "EPUB only" and "Standard"); the root is where an added book goes.
   bookshelf_url: ""
@@ -260,6 +264,8 @@ schema:
   plex_token: password?
   sonarr_url: str?
   sonarr_key: password?
+  sonarr_profile: str?
+  sonarr_root: str?
   lidarr_url: str?
   lidarr_key: password?
   lidarr_profile: int(1,)?
