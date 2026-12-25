@@ -477,13 +477,32 @@ def kobo_send(bs, cfg, a, site, http):
     return {'id': a['id'], 'ok': False, 'message': 'the site did not take the file (HTTP %d)' % status}
 
 
+# Why a book has no copy on the site (1.0.100, R-0568): one fixed word a book, and nothing else. A file's ending is looked up in this list
+# and never sent as it is written, so no path, file name or title can leave in it.
+WHY_ENDINGS = ('mobi', 'azw', 'azw3', 'fb2', 'lit', 'rtf', 'doc', 'docx')
+WHY_READ = {'the file is outside the books folder': 'outside', 'the file could not be read': 'unread', 'the file is empty': 'empty', 'not an EPUB, KEPUB or PDF': 'other'}
+
+
+def why_word(files, book_id):
+    """The one word for a book Bookshelf has no EPUB, KEPUB or PDF of: its file's ending from WHY_ENDINGS, 'other', or 'nofile'. Pure."""
+    words = []
+    for f in files if isinstance(files, list) else []:
+        if not isinstance(f, dict) or not isinstance(f.get('path'), str) or (_int(f.get('bookId')) is not None and f.get('bookId') != book_id):
+            continue
+        _, dot, end = f['path'].rsplit('/', 1)[-1].lower().rpartition('.')
+        words.append(end if dot and end in WHY_ENDINGS else 'other')
+    known = [w for w in WHY_ENDINGS if w in words]
+    return known[0] if known else 'other' if words else 'nofile'
+
+
 COPIES_PER_PASS = 5   # the site's copy (1.0.59, R-0568 4.6): at most this many files a 5-minute pass, so the first 149 take about 2.5 hours
 
 
 def copy_pass(bs, cfg, site, http):
     """Upload the files the site has no copy of yet: the site names the books (GET /books/copies), each is found through Bookshelf
     and read read only from the books share exactly as Send to Kobo reads it, then posted to /books/copy/<id>. Returns log lines
-    (counts and reasons only: never a path, a file name or a title)."""
+    (counts and reasons only: never a path, a file name or a title). A book whose file can't go is told to the site as one fixed
+    word (POST /books/copies); one that may go next time (Bookshelf or the site not answering) is not."""
     base = kobo_dir(cfg)
     if not base or not kobo_share(cfg):
         return []
@@ -494,7 +513,7 @@ def copy_pass(bs, cfg, site, http):
     ids = [i for i in (ans.get('books') or [] if isinstance(ans, dict) else []) if _int(i) is not None][:COPIES_PER_PASS]
     if not ids:
         return []
-    kept, refused = 0, []
+    kept, refused, whys = 0, [], []
     for bid in ids:
         try:
             files = bs.get('/api/v1/bookfile?' + urllib.parse.urlencode({'bookId': bid}))
@@ -503,10 +522,13 @@ def copy_pass(bs, cfg, site, http):
         path = kobo_pick(files, bid) if isinstance(files, list) else None
         if not path:
             refused.append('no EPUB, KEPUB or PDF')
+            if isinstance(files, list):
+                whys.append((bid, why_word(files, bid)))
             continue
         kind, data = kobo_read(path, bs.root, base)
         if not kind:
             refused.append(data)
+            whys.append((bid, WHY_READ.get(data) or ('big' if data.startswith('the file is over') else 'unread')))
             continue
         hdr = {'Content-Type': 'application/octet-stream', 'User-Agent': UA, 'Accept': 'application/json', 'X-Book-Format': kind}
         try:
@@ -518,6 +540,14 @@ def copy_pass(bs, cfg, site, http):
             kept += 1
         else:
             refused.append('the site answered HTTP %d' % status)
+            if status in (400, 413):
+                whys.append((bid, 'bad' if status == 400 else 'big'))
+    if whys:
+        try:
+            http('POST', site + '/books/copies', {'Content-Type': 'application/json', 'User-Agent': UA, 'Accept': 'application/json'},
+                 json.dumps({'v': 1, 'why': [{'book_id': b, 'word': w} for b, w in whys]}, separators=(',', ':')).encode('utf-8'))
+        except (OSError, ValueError):
+            pass   # said again the next time the site asks for the book
     line = 'books: site copies: %d of %d uploaded' % (kept, len(ids))
     if refused:
         line += '; not sent: ' + ', '.join(sorted(set(refused)))
