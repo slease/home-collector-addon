@@ -10,13 +10,18 @@ Read only on Home Assistant. Options:
                 and reading time go to <site>/birds/battery as { v: 1, level, at } when they change, and at most hourly otherwise.
                 Blank: none. Needs birds_event set, like the rest of the job.
 Each run reads the event entity's history since the last visit it saw (GET /history/period, so two visits inside one run are both
-caught), and for each new visit:
+caught). Home Assistant answers one day when no end is given, so every read says its end (1.0.101, bug b-6f11ffcc: after a day with
+no visit the job read the same empty day for ever): the end is now, and a longer gap is read a day at a time, at most MAX_STEPS a
+run, the mark moving past an empty day only after a good read of it (read_history). For each new visit:
   - its words from the event's attributes: species, species_en, confidence, candidates, bird_count, visit_time, each cleaned here
     (a short plain name or nothing; a confidence from 0 to 1, a percent turned into one);
   - its event id: the image entity's event_id when the image still shows this visit (same visit_time), else the last part of
     video_url, else a stand-in from the visit time;
-  - its photo (GET /image_proxy/<birds_photo>), only while the image entity still shows this visit, a JPEG of at most PHOTO_MAX,
-    kept in this add-on's own state folder until the site has it;
+  - its photo: the integration's own photo of this visit (1.0.101: media-source://birdfy_connect/<serial>/photo/<event>, named from
+    the visit's `video` attribute, resolved and read as the clip is, below, with no token to the cloud host), so a visit found late
+    or behind a newer one has its own. The fallback is GET /image_proxy/<birds_photo>, only while the image entity still shows this
+    visit. A JPEG of at most PHOTO_MAX, kept in this add-on's own state folder until the site has it. With no fallback a failed read
+    is tried again after each of PHOTO_WAIT; the log gives only its status;
   - its clip (1.0.85, bug b-be07d39b: no visit had one): the event's video_url, else the image entity's while it shows this visit,
     else the event entity's live state while it is this visit. Taken as a path, or a full URL to Core itself (its own names, the hosts of
     HA's internal_url and external_url from GET /config, a private address or an mDNS name; any other host is shape), with a query
@@ -39,7 +44,9 @@ It posts to theleases.org (src/birds.js), in order, each visit once:
 The visit's answer says which files the site still needs. Never sent: an entity id, a Home Assistant address, the video_url, a
 token. The site takes visits only while cameras are allowed on Site Status (403 otherwise): a 403 or 404 is asked again after
 RETRY_FIRST_S, then twice as long each time, up to RETRY_MAX_S, as the detection job does. Visits wait in the job's state until the
-site takes them (at most MAX_QUEUE, none older than KEEP_S); a visit the site refuses as malformed (400) is dropped with a log line.
+site takes them (at most MAX_QUEUE, none older than KEEP_S, just under the three days the site accepts); a visit the site refuses as malformed (400) is dropped with a log line.
+The job says error, not ok, when it cannot see (1.0.101): the history read failed, or after BLIND_S with no visit the event entity is
+missing, unavailable, or shows a visit the history did not give (asked at most hourly).
 Python 3 standard library only.
 """
 import base64
@@ -68,7 +75,8 @@ QUERY_MAX = 2048         # nor one whose query is longer than this
 CORE_NAMES = ('supervisor', 'homeassistant', 'localhost', '127.0.0.1', '::1')   # Core's own names; with HA's internal_url and external_url hosts, private addresses and mDNS names
 REDIRECTS = (301, 302, 303, 307, 308)
 CLIP_WHY = ('none', 'shape', 'off', 'read', 'big', 'refused')
-MEDIA_RE = re.compile(r'^media-source://birdfy_connect/[A-Za-z0-9_.-]{1,80}/[A-Za-z0-9_-]{1,80}$')
+MEDIA_RE = re.compile(r'^media-source://birdfy_connect/([A-Za-z0-9_.-]{1,80})/([A-Za-z0-9_-]{1,80})$')
+PHOTO_MEDIA_RE = re.compile(r'^media-source://birdfy_connect/[A-Za-z0-9_.-]{1,80}/photo/[A-Za-z0-9_-]{1,80}$')
 WS_HOST, WS_PORT, WS_PATH = 'supervisor', 80, '/core/websocket'   # Core's websocket through the Supervisor, with the add-on's own token
 SIGNED_BASE = 'http://homeassistant:8123'   # Core itself on the add-on network: the signed path is read here, with no token
 WS_MAX = 65536
@@ -82,9 +90,16 @@ NAME_EXTRA = set(" '.,()-")
 PHOTO_MAX = 3 * 1024 * 1024
 CLIP_MAX = 25 * 1024 * 1024
 MAX_QUEUE = 50
-MAX_NEW = 20          # visits taken from one history read
+MAX_NEW = 20          # visits taken in one run; also the unsent visits past which no more are read (the mark waits, so none is lost)
+STEP_S = 86400        # a gap longer than a day (and SETTLE_S) is read this much at a time
+SETTLE_S = 3600       # the mark never moves past an empty stretch that ended less than this long ago
+MAX_STEPS = 7         # history reads in one run; the next run goes on from there
+BLIND_S = 6 * 3600    # with no visit this long, the event entity itself is asked whether the history is missing one
+BLIND_EVERY_S = 3600
+PHOTO_WAIT = (60, 300, 1800)   # a visit's own photo that could not be read is tried again after each of these
 MAX_SEND = 5          # visits sent in one run
-KEEP_S = 86400
+KEEP_S = 71 * 3600    # the site takes a visit up to three days old (KEEP_BACK_MS in src/birds.js); an hour inside it
+CAUGHT_S = 3600       # a visit found this long after it happened was caught up: its clip tries count from when it was found
 FIRST_LOOK_S = 3600   # the first run looks back an hour
 CLIP_AT = (60, 180, 600, 1800)   # the clip is tried this many seconds after the visit (1.0.85, 08: Birdfy's cloud clip may not be ready yet)
 CLIP_TRIES = len(CLIP_AT)
@@ -336,6 +351,61 @@ def visits_from(history, mark):
     return out[:MAX_NEW]
 
 
+def read_history(http, ha, ev, mark, now):
+    """The event's visits after mark, read to now: (visits oldest first, the new mark, None or why a read failed, True when more is
+    left for the next run). Each read names its end. A gap over a day is read in STEP_S steps, at most MAX_STEPS, and the mark moves
+    past a whole step only after a good read of it; the last, partial step moves it only to a visit found there."""
+    out = []
+    for _ in range(MAX_STEPS):
+        a = (secs(mark) or now) + 1
+        if a >= now:
+            return out, mark, None, False
+        whole = now - a > STEP_S + SETTLE_S
+        b = a + STEP_S if whole else now
+        url = CORE + '/history/period/' + urllib.parse.quote(stamp(a)) + '?' + urllib.parse.urlencode({'filter_entity_id': ev, 'end_time': stamp(b)}) + '&skip_initial_state'
+        try:
+            st, data = http('GET', url, ha)
+        except (OSError, ValueError):
+            st, data = 0, b''
+        try:
+            hist = json.loads((data or b'null').decode('utf-8')) if 200 <= st < 300 else None
+        except ValueError:
+            hist = None
+        if not isinstance(hist, list):
+            return out, mark, 'the history read failed (%s)' % st, True
+        out += visits_from(hist, mark)
+        if len(out) >= MAX_NEW:
+            out = out[:MAX_NEW]
+            return out, out[-1][0], None, True
+        if out:
+            mark = max(mark, out[-1][0])
+        if not whole:
+            return out, mark, None, False
+        mark = max(mark, stamp(b - 1))   # the next read starts at b, so nothing between the two is missed
+    return out, mark, None, True
+
+
+def blind_words(http, ha, ev, last):
+    """Why the job is blind, from the event entity's own state after a long quiet, else ''. last: the newest visit it has seen."""
+    try:
+        st, data = http('GET', CORE + '/states/' + ev, ha)
+        s = json.loads((data or b'null').decode('utf-8')) if 200 <= st < 300 else None
+    except (OSError, ValueError):
+        return ''   # Home Assistant did not answer: the next history read says so
+    if st == 404:
+        return 'the feeder\'s event entity is not in Home Assistant'
+    if not isinstance(s, dict):
+        return ''
+    if s.get('state') == 'unavailable':
+        return 'the feeder\'s event entity is unavailable in Home Assistant'
+    t = secs(iso(s.get('state')))
+    return 'the feeder shows a visit that Home Assistant\'s history does not have' if t and t > (secs(last) or 0) + 60 else ''
+
+
+def ago_words(s):
+    return '%d hours ago' % (s // 3600) if s < 2 * 86400 else '%d days ago' % (s // 86400)
+
+
 def body_of(key, when, attrs, clip_why=None):
     """The visit post: nothing but the cleaned words, and why there is no clip (a fixed word, or None). Pure."""
     return {'v': 1, 'event_id': key, 'at': when, 'species': name(attrs.get('species')), 'species_en': name(attrs.get('species_en')),
@@ -405,6 +475,34 @@ def drop_files(cfg, item):
             os.remove(os.path.join(files_dir(cfg), p))
         except OSError:
             pass
+
+
+def save_photo(cfg, key, pic):
+    """Keep a JPEG until the site has it; its file name."""
+    os.makedirs(files_dir(cfg), exist_ok=True)
+    with open(os.path.join(files_dir(cfg), key + '.jpg'), 'wb') as f:
+        f.write(pic)
+    return key + '.jpg'
+
+
+def photo_media(video):
+    """The media-source id of a visit's own photo, from its clip's (the `video` attribute), else None. Pure."""
+    m = MEDIA_RE.match(video) if isinstance(video, str) else None
+    return 'media-source://birdfy_connect/%s/photo/%s' % m.groups() if m else None
+
+
+def photo_get(fetch, media_id, tok):
+    """(the visit's own photo, '') or (None, why): resolve_media's link read as the clip's is, no token to the cloud host. why is a few
+    plain words: never the link, the id or an address."""
+    kind, val = resolve_clip(media_id, tok)
+    if not kind:
+        return None, val
+    st, pic = (cloud_get if kind == 'cloud' else signed_get)(fetch, val, PHOTO_MAX)
+    if st != 200:
+        return None, 'it answered %s' % st
+    if pic is None:
+        return None, 'it is over %d MB' % (PHOTO_MAX // (1024 * 1024))
+    return (pic, '') if pic[:2] == b'\xff\xd8' else (None, 'it is not a JPEG')
 
 
 def post_json(http, url, body):
@@ -555,7 +653,7 @@ def resolve_clip(media_id, tok):
     """What resolve_media gives for a media-source id over Core's websocket with the add-on's own token: ('cloud', a direct https
     address, cloud_link), ('signed', a relative signed /api/ path, signed_path), or (None, why). why is a few plain words for the
     log: never the address, the path or a query."""
-    if not MEDIA_RE.match(media_id or ''):
+    if not (MEDIA_RE.match(media_id or '') or PHOTO_MEDIA_RE.match(media_id or '')):
         return None, 'no media-source id'
     try:
         ws = (ws_open or ws_connect)(20)
@@ -591,27 +689,27 @@ def resolve_clip(media_id, tok):
         ws.close()
 
 
-def cloud_get(fetch, url):
-    """The clip read straight from the cloud link with no Home Assistant token (it is not Home Assistant's), at most CLIP_MAX, one hop
+def cloud_get(fetch, url, cap=CLIP_MAX):
+    """The clip read straight from the cloud link with no Home Assistant token (it is not Home Assistant's), at most cap, one hop
     to another public https host and no further. (status, bytes or None over cap)."""
-    st, data = fetch(url, {}, CLIP_MAX, 120)
+    st, data = fetch(url, {}, cap, 120)
     loc = getattr(data, 'location', None)
     if st in REDIRECTS:
         if loc and public_https(loc):
-            return fetch(loc, {}, CLIP_MAX, 120)
+            return fetch(loc, {}, cap, 120)
         f = Failed(b'')
         f.said = 'a redirect to ' + (host_of(loc) or 'nowhere') + ', not followed'
         return st, f
     return st, data
 
 
-def signed_get(fetch, path):
+def signed_get(fetch, path, cap=CLIP_MAX):
     """The clip read straight from Core at SIGNED_BASE + the signed path, with no token; one hop to a public https host."""
-    st, data = fetch(SIGNED_BASE + path, {}, CLIP_MAX, 120)
+    st, data = fetch(SIGNED_BASE + path, {}, cap, 120)
     loc = getattr(data, 'location', None)
     if st in REDIRECTS:
         if loc and public_https(loc):
-            return fetch(loc, {}, CLIP_MAX, 120)
+            return fetch(loc, {}, cap, 120)
         f = Failed(b'')
         f.said = 'a redirect to ' + (host_of(loc) or 'nowhere') + ', not followed'
         return st, f
@@ -669,16 +767,12 @@ def run(cfg, now, http, fetch=None):
 
     # ---- read: the event's history since the mark, and the image entity
     mark = state.get('mark') or stamp(now - FIRST_LOOK_S)
-    start = stamp((secs(mark) or now) + 1)
-    url = CORE + '/history/period/' + urllib.parse.quote(start) + '?' + urllib.parse.urlencode({'filter_entity_id': ev}) + '&skip_initial_state'
-    try:
-        st, data = http('GET', url, ha)
-        hist = json.loads((data or b'null').decode('utf-8')) if 200 <= st < 300 else None
-    except (OSError, ValueError):
-        hist = None
-    new = visits_from(hist, state.get('mark')) if hist is not None else []
-    if hist is not None and not state.get('mark'):
-        state['mark'] = mark
+    state.setdefault('last', mark)   # the newest visit seen, or where the job began; the mark itself moves past empty days too
+    new, why_not, behind = [], None, True   # behind too while the visits already read wait for the site
+    if sum(1 for q in queue if q.get('stage') == 'visit') < MAX_NEW:
+        new, read_to, why_not, behind = read_history(http, ha, ev, mark, now)
+        if state.get('mark') or not why_not:
+            state['mark'] = read_to
     image = None
     if new and img:
         try:
@@ -689,8 +783,12 @@ def run(cfg, now, http, fetch=None):
     have = set(q.get('key') for q in queue)
     live = []   # the event entity's live state, read at most once a run and only when a visit's history has no video_url
     host_cache = []   # Home Assistant's own URL hosts, read at most once a run and only for a full video_url
+    too_old = 0
     for changed, when, attrs in new:
-        state['mark'] = changed
+        state['last'] = max(state['last'], changed)
+        if (secs(when) or 0) < now - KEEP_S:
+            too_old += 1
+            continue
         attrs = with_video(attrs, image, when, live, http, ha, ev)
         vu = attrs.get('video_url')
         hosts = ha_hosts(http, ha, host_cache) if isinstance(vu, str) and '://' in vu else ()
@@ -707,19 +805,29 @@ def run(cfg, now, http, fetch=None):
         if img and iso(ia.get('visit_time')) == when:
             st, pic = fetch(CORE + '/image_proxy/' + img, {'Authorization': 'Bearer ' + tok}, PHOTO_MAX)
             if st == 200 and pic and pic[:2] == b'\xff\xd8':
-                os.makedirs(files_dir(cfg), exist_ok=True)
-                fn = key + '.jpg'
-                with open(os.path.join(files_dir(cfg), fn), 'wb') as f:
-                    f.write(pic)
-                item['photo'] = fn
+                item['photo'] = save_photo(cfg, key, pic)
+        pm = photo_media(attrs.get('video')) if img else None
+        if pm:
+            item['photo_media'] = pm   # its own photo, read as it is sent; the one saved above is the fallback
+        if now - (secs(when) or now) > CAUGHT_S:
+            item['found'] = now
         src = clip_source(attrs.get('video_url'), hosts)
         if clips and src:
             item['clip'] = src[0]
             if isinstance(attrs.get('video'), str) and MEDIA_RE.match(attrs['video']):
                 item['media'] = attrs['video']
         queue.append(item)
+    if too_old:
+        lines.append('birds: %d visit%s over three days old, too old for the site, left out' % (too_old, '' if too_old == 1 else 's'))
     while len(queue) > MAX_QUEUE:
         drop_files(cfg, queue.pop(0))
+
+    # ---- a long quiet: is it blind?
+    if why_not or behind or new:
+        state.pop('blind', None)
+    elif now - (secs(state['last']) or now) > BLIND_S and now - float(state.get('blind_at') or 0) >= BLIND_EVERY_S:
+        state['blind_at'] = now
+        state['blind'] = blind_words(http, ha, ev, state['last'])
 
     # ---- the battery
     bat = str(cfg.get('birds_battery') or '').strip()
@@ -743,6 +851,13 @@ def run(cfg, now, http, fetch=None):
         queue = [q for q in queue if id(q) not in gone]
         cfg['outcome'] = 'sent %d, waiting %d' % (sent, len(queue))
     state['queue'] = queue
+    quiet = now - (secs(state['last']) or now)
+    if why_not or state.get('blind'):
+        cfg['failed'], cfg['outcome'] = True, why_not or state['blind']
+    elif behind:
+        cfg['outcome'] = '; '.join(x for x in (cfg.get('outcome'), 'still reading older history') if x)
+    elif quiet > STEP_S:
+        cfg['outcome'] = '; '.join(x for x in (cfg.get('outcome'), 'last visit %s' % ago_words(quiet)) if x)
     return finish(state, lines)
 
 
@@ -787,7 +902,27 @@ def refused(state, st, lines, now):
 
 
 def send_one(cfg, http, fetch, site, tok, q, lines, state, now):
-    """Move one visit along: visit, then photo, then clip. True when the site has all it will get."""
+    """Move one visit along. True when the site has all it will get: a photo still to be tried again keeps it."""
+    return move_along(cfg, http, fetch, site, tok, q, lines, state, now) and not q.get('photo_media')
+
+
+def own_photo(cfg, fetch, tok, q, lines, now):
+    """Read the visit's own photo; the saved one stands when it fails, and with none it is tried again after PHOTO_WAIT."""
+    pic, why = photo_get(fetch, q['photo_media'], tok)
+    n = int(q.get('photo_tries') or 0)
+    if pic:
+        q['photo'] = save_photo(cfg, q['key'], pic)
+    elif not q.get('photo') and n < len(PHOTO_WAIT):
+        q['photo_tries'], q['photo_next'] = n + 1, now + PHOTO_WAIT[n]
+        lines.append('birds: photo try %d of %d: %s' % (n + 1, len(PHOTO_WAIT) + 1, why))
+        return
+    else:
+        lines.append('birds: a visit\'s own photo could not be read: %s; %s' % (why, 'sent the last-visit photo' if q.get('photo') else 'sent without it'))
+    q.pop('photo_media', None)
+
+
+def move_along(cfg, http, fetch, site, tok, q, lines, state, now):
+    """Visit, then photo, then clip. True when nothing but a photo try can be left."""
     key = q['key']
     if q.get('stage') == 'visit':
         st, ans = post_json(http, site + '/birds/visit', q['body'])
@@ -796,6 +931,7 @@ def send_one(cfg, http, fetch, site, tok, q, lines, state, now):
             return False
         if st == 400:
             lines.append('birds: the site refused a visit as malformed (%s); it is dropped' % ((ans or {}).get('message') or '400')[:120])
+            q.pop('photo_media', None)
             return True
         if st != 200 or not isinstance(ans, dict):
             return False
@@ -805,9 +941,12 @@ def send_one(cfg, http, fetch, site, tok, q, lines, state, now):
         if not need.get('photo'):
             drop_files(cfg, q)
             q.pop('photo', None)
+            q.pop('photo_media', None)
         if not need.get('clip'):
             q.pop('clip', None)
         q['stage'] = 'files'
+    if q.get('photo_media') and now >= float(q.get('photo_next') or 0):
+        own_photo(cfg, fetch, tok, q, lines, now)
     if q.get('photo'):
         try:
             with open(os.path.join(files_dir(cfg), q['photo']), 'rb') as f:
@@ -898,9 +1037,10 @@ def send_one(cfg, http, fetch, site, tok, q, lines, state, now):
 
 
 def clip_due(q):
-    """When the visit's next clip try is due (epoch seconds): CLIP_AT, then CLIP_LATE, after the visit, by tries made. Pure."""
+    """When the visit's next clip try is due (epoch seconds): CLIP_AT, then CLIP_LATE, after the visit, by tries made. A visit
+    caught up late counts from when it was found, its first try at once. Pure."""
     at = CLIP_AT + CLIP_LATE
-    return (secs(q.get('at') or '') or 0) + at[min(int(q.get('clip_tries') or 0), len(at) - 1)]
+    return max(secs(q.get('at') or '') or 0, float(q.get('found') or 0) - CLIP_AT[0]) + at[min(int(q.get('clip_tries') or 0), len(at) - 1)]
 
 
 def is_late(q):
@@ -914,8 +1054,11 @@ def try_words(n):
 
 
 def clip_waits(q, now):
-    """True while a visit has only its clip left and the next try is not due yet. Pure."""
-    return q.get('stage') == 'files' and not q.get('photo') and bool(q.get('clip')) and now < clip_due(q)
+    """True while a visit has only its clip, or its own photo, left to try and no try is due yet. Pure."""
+    clip, pic = bool(q.get('clip')), bool(q.get('photo_media'))
+    if q.get('stage') != 'files' or q.get('photo') or not (clip or pic):
+        return False
+    return not (clip and now >= clip_due(q)) and not (pic and now >= float(q.get('photo_next') or 0))
 
 
 def say_why(http, site, q, why, status=None):
