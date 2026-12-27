@@ -43,13 +43,15 @@ KINDS = ('door', 'sensor', 'presence', 'battery', 'device_online', 'media', 'nas
          # 1.0.93 (R-0320 6.10): a camera's description, the one sentence Home Assistant wrote into a text helper, for the site's
          # Camera Log. camera_text.py cleans it first and holds back a line with a name, a number or a plate; only the entities the
          # options list with this kind, and the site takes it only from the helpers it knows, while cameras are allowed there
-         'camera_text')
+         'camera_text',
+         # 1.0.104 (R-0086 3.1): a leak sensor on a floor, wet, dry or unknown, listed by hand, with its room and when it was last seen
+         'leak')
 NUMERIC = ('sensor', 'battery', 'router_client', 'printer', 'water_heater', 'frigate')
 FRIGATE_UNITS = ('ms', '%')   # 1.0.46: a frigate reading in any other unit is not sent (the site refuses the whole push for one)   # printer: a toner or drum level, percent
 MAX_ITEMS = 400   # 1.0.86 (b-3cb6f405): was 200; the site takes 400 a push, and 4 lights were cut at 200
 
 
-VERSION = '1.0.101'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
+VERSION = '1.0.104'   # sent on every push as `addon` (1.0.29, bug b-4c9bf392); the site's ADDON_VERSION (src/home-collector.js) must match
 
 
 def log(msg):
@@ -183,6 +185,8 @@ def to_state(kind, state, attrs):
         if v is not None:   # a camera_fps sensor listed as the camera: no frames is offline
             return ('online' if v > 0 else 'offline'), None
         return 'online', None
+    if kind == 'leak':   # 1.0.104: only a plain on or off counts; anything else is unknown, never dry
+        return {'on': 'wet', 'off': 'dry'}.get(s, 'unknown'), None
     if s in ('unavailable', 'unknown', 'none', ''):
         return 'unknown', None
     if kind == 'door':
@@ -1306,6 +1310,23 @@ def led_sig(led):
     return json.dumps(d, sort_keys=True, separators=(',', ':'))
 
 
+LEAK_TAIL = re.compile(r'_(water_leak|moisture|leak|wet|water)$')
+TIME_RE = re.compile(r'^\d{4}-\d{2}-\d{2}T[0-9:.]+([+-]\d{2}:\d{2}|Z)?$')
+
+
+def last_seen_ids(eid):
+    """1.0.104: where Zigbee2MQTT's own last seen time for a leak sensor would be, its whole name first. Pure."""
+    name = eid.split('.', 1)[1] if '.' in eid else eid
+    return ['sensor.%s_last_seen' % n for n in dict.fromkeys((name, LEAK_TAIL.sub('', name)))]
+
+
+def last_seen(states, eid):
+    """1.0.104 (R-0086 3.1): when a leak sensor last sent anything, from its last seen entity, or None. Home Assistant's own
+    last_reported is not used: it stands still while a battery sensor repeats the same value. Pure."""
+    by = {s.get('entity_id'): s.get('state') for s in states if isinstance(s, dict)} if isinstance(states, list) else {}
+    return next((by[i] for i in last_seen_ids(eid) if isinstance(by.get(i), str) and TIME_RE.match(by[i])), None)
+
+
 def items_from_states(states, allow, areas=None, siblings=None, now=None, plants=None, irrigation=None, bins=None, bins_checked=None, rooms=None):
     """Home Assistant's /api/states answer filtered to the allowlist and turned into the site's items, in allowlist order.
     areas: {light or appliance id: area name}; a light or appliance carries its area (its room) as `area`, nothing else does.
@@ -1359,6 +1380,10 @@ def items_from_states(states, allow, areas=None, siblings=None, now=None, plants
         rep = s.get('last_reported')
         if (kind in ('sensor', 'battery') or (pm and pm['role'] != 'light')) and isinstance(rep, str) and re.match(r'^\d{4}-\d{2}-\d{2}T[0-9:.]+([+-]\d{2}:\d{2}|Z)?$', rep):
             item['reported'] = rep
+        if kind == 'leak':   # 1.0.104: left off when Zigbee2MQTT gives no time, so the site never calls it quiet
+            seen = last_seen(states, eid)
+            if seen:
+                item['reported'] = seen
         name = attrs.get('friendly_name')
         if isinstance(name, str) and name.strip():
             item['name'] = ' '.join(name.split())[:60]
@@ -1378,7 +1403,7 @@ def items_from_states(states, allow, areas=None, siblings=None, now=None, plants
             if 'value' in item and 'unit' not in item:
                 item['unit'] = '°F'   # Home Assistant gives a zone's temperatures in the house's own unit and does not say it on the entity
         # a room's area (1.0.5 lights, 1.0.7 appliances; 1.0.36 thermostat zones and room temperature sensors, for Comfort by floor)
-        if areas and areas.get(eid) and (kind in ('light', 'appliance', 'climate') or (kind == 'sensor' and is_degrees(item.get('unit')))):
+        if areas and areas.get(eid) and (kind in ('light', 'appliance', 'climate', 'leak') or (kind == 'sensor' and is_degrees(item.get('unit')))):
             item['area'] = areas[eid]
         if kind == 'appliance' and siblings and siblings.get(eid) and item.get('state') in ('running', 'paused'):
             left = remaining_minutes(every.get(siblings[eid]), now)
@@ -1421,6 +1446,11 @@ def refuses_irrigation(code, ans):
 def refuses_leds(code, ans):
     """True when the site answered 400 naming the led_controller kind (1.0.63): a site from before it. Pure."""
     return code == 400 and isinstance(ans, dict) and 'led_controller' in str(ans.get('message', ''))
+
+
+def refuses_leak(code, ans):
+    """True when the site answered 400 naming the leak kind (1.0.104): a site from before it. Pure."""
+    return code == 400 and isinstance(ans, dict) and 'kind "leak"' in str(ans.get('message', ''))
 
 
 def refuses_porch(code, ans):
@@ -1518,6 +1548,7 @@ def refuses_room(code, ans):
     return code == 400 and ('pc_room' in msg or 'unknown field "color"' in msg)   # 1.0.89 (b-78be2991): only this kind sends color, and a site from before it names the field
 
 
+LEAK_RETRY_S = 600   # 1.0.104: after an older site refuses a leak sensor, it is offered again this soon, never dropped until a restart
 ROOM_RETRY_S = 3600   # after the site refuses a pc room reading, the pushes go without the room this long
 
 
@@ -1777,6 +1808,7 @@ def main():
     rlabeled, rooms_at, rooms_said, send_rooms = None, None, None, True   # 1.0.79: the room_temp label (room thermometers, for Comfort)
     send_porch = True   # 1.0.68 (R-0320 6.6): the package-on-porch switch rides every push unless the site refused it (until restart)
     send_ctext = True   # 1.0.93 (R-0320 6.10): the cameras' descriptions ride every push unless the site refused them (until restart)
+    leak_off_until = 0.0   # 1.0.104: leak sensors ride every push; after an older site refuses the kind they wait LEAK_RETRY_S
     send_leds = True   # 1.0.63 (R-0645 2.4): light controllers ride every push unless an older site refused the kind (until restart)
     led_entries = [e for e in (opts.get('entities') or []) if isinstance(e, dict) and e.get('kind') == 'led_controller' and isinstance(e.get('entity'), str)]
     wled_at, wled_said, fit_said = None, None, 0   # 1.0.76: each controller's WLED address (hourly) and the filler lights left out
@@ -1841,7 +1873,7 @@ def main():
                 log(rline)
             rooms_said = rline
             degree = {x.get('entity_id') for x in states if isinstance(x, dict) and is_degrees((x.get('attributes') or {}).get('unit_of_measurement'))} if isinstance(states, list) else set()
-            lights = tuple(sorted(e for e, k in watch.items() if k in ('light', 'appliance', 'climate') or (k == 'sensor' and e in degree)))   # each one's room (1.0.36: zones and temperature sensors too)
+            lights = tuple(sorted(e for e, k in watch.items() if k in ('light', 'appliance', 'climate', 'leak') or (k == 'sensor' and e in degree)))   # each one's room (1.0.36: zones and temperature sensors too)
             if lights != areas_for or areas_at is None or time.monotonic() - areas_at >= AREA_EVERY_S:
                 areas, areas_at, areas_for = get_areas(tok, list(lights)), time.monotonic(), lights
                 sibs = get_siblings(tok, [e for e in lights if watch.get(e) == 'appliance'])
@@ -1852,6 +1884,8 @@ def main():
                 items = [it for it in items if it.get('kind') != 'porch_package']
             if not send_ctext:
                 items = [it for it in items if it.get('kind') != 'camera_text']
+            if time.monotonic() < leak_off_until:
+                items = [it for it in items if it.get('kind') != 'leak']
             if led_entries and send_leds:   # 1.0.76 (R-0645 2.10): each look's real colors and effect from the controller itself
                 if wled_at is None or time.monotonic() - wled_at >= WLED_EVERY_S:
                     whosts, wled_at = wled_hosts(tok, led_entries), time.monotonic()
@@ -1905,6 +1939,11 @@ def main():
                     log('the site does not take light controllers yet; pushes go without them until the add-on restarts')
                     send_leds = False
                     send = [it for it in send if it.get('kind') != 'led_controller']
+                    code, ans = push(url, payload(send, 'heartbeat' if due else 'change', wl, send_version, send_reported, send_plants, send_irrigation, send_bins))
+                if any(it.get('kind') == 'leak' for it in send) and refuses_leak(code, ans):   # a site from before 1.0.104 (a rollback)
+                    log('the site does not take leak sensors yet; pushes go without them, trying again in %d minutes' % (LEAK_RETRY_S // 60))
+                    leak_off_until = time.monotonic() + LEAK_RETRY_S
+                    send = [it for it in send if it.get('kind') != 'leak']
                     code, ans = push(url, payload(send, 'heartbeat' if due else 'change', wl, send_version, send_reported, send_plants, send_irrigation, send_bins))
                 if send_porch and refuses_porch(code, ans):   # a site from before 1.0.68, or cameras not allowed on Site Status
                     log('the site does not take the package-on-porch switch; pushes go without it until the add-on restarts')
