@@ -37,10 +37,17 @@ run, the mark moving past an empty day only after a good read of it (read_histor
     ws://supervisor/core/websocket with the add-on's own token, and the signed path it returns (a relative /api/ path with an
     authSig query) is read straight from Core at SIGNED_BASE with no token. The log says which way a clip came; the signed query is
     never logged or sent.
+  - stills from its clip (1.0.105, R-0741 2.4), for the site's bird ID: when ffmpeg is on this machine and the clip is due inside the
+    site's wait, the photo goes with ?frames=1. Only when the site answers that it is holding the ID for them, and the clip was then
+    taken, are they made (Stills): one ffmpeg at a time, on its own thread so nothing waits for it, one processor thread, low
+    priority, stopped after STILL_KILL_S, reading only the two files written for it, which are deleted after. STILL_AT says where in
+    the clip; one that looks the same as the photo or another still is left out, and at most STILLS_MAX go, on the next run. With no
+    ffmpeg, a clip it cannot read or an older site, the visit goes as before.
 It posts to theleases.org (src/birds.js), in order, each visit once:
   POST <site>/birds/visit           { v: 1, event_id, at, species, species_en, confidence, candidates, bird_count, clip_why }
   POST <site>/birds/photo/<event>   the JPEG
   POST <site>/birds/clip/<event>    the MP4
+  POST <site>/birds/frame/<event>/<n>?of=<how many>   a still from the clip, only when the site holds the ID for it
 The visit's answer says which files the site still needs. Never sent: an entity id, a Home Assistant address, the video_url, a
 token. The site takes visits only while cameras are allowed on Site Status (403 otherwise): a 403 or 404 is asked again after
 RETRY_FIRST_S, then twice as long each time, up to RETRY_MAX_S, as the detection job does. Visits wait in the job's state until the
@@ -55,7 +62,12 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import socket
+import subprocess
+import tempfile
+import threading
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -107,6 +119,17 @@ CLIP_TRIES = len(CLIP_AT)
 # visit is still kept (KEEP_S). The site has its reason by then and is not told again; a clip that comes late clears it.
 CLIP_LATE = (2 * 3600, 4 * 3600, 8 * 3600, 16 * 3600, 23 * 3600)
 MAX_LATE = 1          # late tries in one run, after the newer visits have gone
+STILLS_MAX = 2        # stills sent for a visit (FRAMES_MAX in src/birds.js)
+STILL_AT = (0.15, 0.45, 0.75)   # where in the clip they are taken, as parts of its length
+STILL_W = 640
+STILL_CAP = 300 * 1024   # LIMITS.frame in src/birds.js
+STILL_KILL_S = 10
+STILL_WAIT_S = 140    # the site holds the ID 150 s (HOLD_MS); after this the stills are not worth sending
+STILL_LEAD_S = 110    # a clip due later than this would come too late for them
+STILLS_WAITING = 3    # visits being made or waiting to be; each holds a clip on disk
+GRAY = 32             # the small gray copy, GRAY by GRAY, that two pictures are compared by
+GRAY_STEP = 16        # a cell differs when it is this much lighter or darker (of 255)
+GRAY_CELLS = 8        # fewer differing cells than this is the same picture
 RETRY_FIRST_S = 90
 RETRY_MAX_S = 3600
 
@@ -469,8 +492,8 @@ def files_dir(cfg):
 
 
 def drop_files(cfg, item):
-    p = item.get('photo')
-    if p:
+    STILLS.forget(item.get('key'))
+    for p in [x for x in (item.get('photo'), item.get('still_photo')) if x]:
         try:
             os.remove(os.path.join(files_dir(cfg), p))
         except OSError:
@@ -736,6 +759,203 @@ def with_video(attrs, image, when, live, http, ha, ev):
     return attrs
 
 
+def mp4_seconds(b):
+    """How long an MP4 plays, from its movie header (moov/mvhd), or None. Pure."""
+    def boxes(at, end):
+        while at + 8 <= end:
+            n, kind, head = int.from_bytes(b[at:at + 4], 'big'), b[at + 4:at + 8], 8
+            if n == 1:
+                n, head = int.from_bytes(b[at + 8:at + 16], 'big'), 16
+            elif n == 0:
+                n = end - at
+            if n < head or at + n > end:
+                return
+            yield kind, at + head, at + n
+            at += n
+    for kind, at, end in boxes(0, len(b)):
+        if kind != b'moov':
+            continue
+        for k, a, e in boxes(at, end):
+            if k != b'mvhd' or e - a < 20:
+                continue
+            wide = b[a] == 1
+            if wide and e - a < 32:
+                return None
+            scale = int.from_bytes(b[a + 20:a + 24] if wide else b[a + 12:a + 16], 'big')
+            length = int.from_bytes(b[a + 24:a + 32] if wide else b[a + 16:a + 20], 'big')
+            secs_ = length / scale if scale else 0
+            return secs_ if 0 < secs_ <= 600 else None
+    return None
+
+
+def still_args(folder, length, photo):
+    """The one ffmpeg command: a JPEG and a small gray copy at each of STILL_AT, and the photo's gray copy. It may open files only. Pure."""
+    here = lambda n: os.path.join(folder, n)
+    safe = ['-threads', '1', '-protocol_whitelist', 'file']
+    a = ['nice', '-n', '15', 'ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'quiet', '-y', '-filter_threads', '1']
+    for part in STILL_AT:
+        a += safe + ['-ss', '%.2f' % (length * part), '-f', 'mp4', '-i', here('clip.mp4')]
+    if photo:
+        a += safe + ['-f', 'jpeg_pipe', '-i', here('photo.jpg')]
+    small = ['-frames:v', '1', '-vf', 'scale=%d:%d:flags=area,format=gray' % (GRAY, GRAY), '-threads', '1', '-f', 'rawvideo']
+    for i in range(len(STILL_AT)):
+        a += ['-map', '%d:v:0' % i, '-frames:v', '1', '-vf', "scale='min(%d,iw)':-2" % STILL_W, '-threads', '1', '-c:v', 'mjpeg', '-q:v', '4', '-f', 'image2', '-update', '1', here('%d.jpg' % i)]
+        a += ['-map', '%d:v:0' % i] + small + [here('%d.gray' % i)]
+    if photo:
+        a += ['-map', '%d:v:0' % len(STILL_AT)] + small + [here('photo.gray')]
+    return a
+
+
+def same_picture(a, b):
+    """True when two gray copies show the same picture. Pure."""
+    return sum(1 for x, y in zip(a, b) if abs(x - y) >= GRAY_STEP) < GRAY_CELLS
+
+
+def pick_stills(made, photo):
+    """made: [(jpeg, gray)] in clip order. The ones to send: not the same as the photo or one already picked, at most STILLS_MAX. Pure."""
+    picked, seen = [], [photo] if photo and len(photo) == GRAY * GRAY else []
+    for jpeg, gray in made:
+        if len(picked) < STILLS_MAX and jpeg[:2] == b'\xff\xd8' and len(jpeg) <= STILL_CAP and len(gray) == GRAY * GRAY and not any(same_picture(gray, g) for g in seen):
+            picked.append(jpeg)
+            seen.append(gray)
+    return picked
+
+
+class Stills:
+    """Makes a clip's stills beside the job, never in it: start() returns at once, take() asks whether they are ready. A restart of the
+    add-on forgets them, and the site then goes on without."""
+
+    def __init__(self, run=subprocess.run, folder=None):
+        self.run, self.folder = run, folder or os.path.join(tempfile.gettempdir(), 'birds-stills')
+        self.one, self.guard, self.jobs, self.has = threading.Lock(), threading.Lock(), {}, None
+
+    def works(self):
+        """Is there an ffmpeg that runs? Asked once, when the first photo goes; whatever an earlier run left behind is cleared then."""
+        if self.has is None:
+            self.has = False
+            try:
+                shutil.rmtree(self.folder, ignore_errors=True)
+                self.has = self.run(['nice', '-n', '15', 'ffmpeg', '-version'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5).returncode == 0
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+        return self.has
+
+    def start(self, key, clip, photo):
+        """True when the stills for this visit are being made."""
+        length = mp4_seconds(clip)
+        with self.guard:
+            if not length or key in self.jobs or len(self.jobs) >= STILLS_WAITING:
+                return False
+            self.jobs[key] = None
+        folder = None
+        try:
+            os.makedirs(self.folder, exist_ok=True)
+            folder = tempfile.mkdtemp(dir=self.folder)
+            for name_, data in (('clip.mp4', clip), ('photo.jpg', photo)):
+                if data:
+                    with open(os.path.join(folder, name_), 'wb') as f:
+                        f.write(data)
+            threading.Thread(target=self.make, args=(key, folder, length, bool(photo)), name='birds-stills', daemon=True).start()
+            return True
+        except (OSError, RuntimeError):
+            if folder:
+                shutil.rmtree(folder, ignore_errors=True)
+            self.forget(key)
+            return False
+
+    def make(self, key, folder, length, photo):
+        out = {'stills': [], 'why': 'the clip could not be read', 'took': 0.0}
+        try:
+            with self.one:   # one ffmpeg at a time
+                t = time.monotonic()
+                try:
+                    self.run(still_args(folder, length, photo), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=STILL_KILL_S)
+                    made = []
+                    for i in range(len(STILL_AT)):
+                        pair = [self.read(folder, '%d.%s' % (i, end)) for end in ('jpg', 'gray')]
+                        if all(pair):
+                            made.append(pair)
+                    out['stills'] = pick_stills(made, self.read(folder, 'photo.gray'))
+                    if made and not out['stills']:
+                        out['why'] = 'they look the same as the photo'
+                except subprocess.TimeoutExpired:   # run() has killed it
+                    out['why'] = 'it took over %d seconds and was stopped' % STILL_KILL_S
+                except (OSError, ValueError):
+                    pass
+                out['took'] = time.monotonic() - t
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+            with self.guard:
+                if key in self.jobs:
+                    self.jobs[key] = out
+
+    @staticmethod
+    def read(folder, name_):
+        try:
+            with open(os.path.join(folder, name_), 'rb') as f:
+                return f.read(STILL_CAP + 1)
+        except OSError:
+            return b''
+
+    def making(self, key):
+        with self.guard:
+            return key in self.jobs and self.jobs[key] is None
+
+    def take(self, key):
+        with self.guard:
+            return self.jobs.get(key)
+
+    def forget(self, key):
+        with self.guard:
+            self.jobs.pop(key, None)
+
+
+STILLS = Stills()
+
+
+def post_photo(http, url, pic):
+    """(status, held): held only when the site says it keeps the ID back for the clip's stills. A site from before them never does."""
+    try:
+        st, data = http('POST', url, {'Content-Type': 'image/jpeg', 'User-Agent': UA}, pic, 60)
+    except (OSError, ValueError):
+        return 0, False
+    try:
+        ans = json.loads((data or b'null').decode('utf-8'))
+    except ValueError:
+        ans = None
+    return st, st == 200 and isinstance(ans, dict) and ans.get('held') is True
+
+
+def send_stills(http, site, q, lines, now):
+    """Send what was made for this visit, in order. True when there is nothing more to do; False asks again next run, until the site
+    has stopped waiting. A refusal is let go: the visit is whole without them."""
+    key, got = q['key'], STILLS.take(q['key'])
+    if got is None and STILLS.making(key) and now < q['stills_until']:
+        return False
+    if got is None:
+        lines.append('birds: no stills from a clip: they were not ready in time')
+    elif not got['stills']:
+        lines.append('birds: no stills from a clip: %s (%.1f s)' % (got['why'], got['took']))
+    elif now >= q['stills_until']:
+        lines.append('birds: no stills from a clip: the site was not reached in time')
+    else:
+        n, of = int(q.get('stills_sent') or 0), len(got['stills'])
+        while n < of:
+            st = post_bytes(http, '%s/birds/frame/%s/%d?of=%d' % (site, key, n + 1, of), 'image/jpeg', got['stills'][n], 20)
+            if st == 0 or st >= 500:
+                return False
+            if st != 200:
+                lines.append('birds: the site did not take a still (%d)' % st)
+                break
+            n += 1
+            q['stills_sent'] = n
+        if n == of:
+            lines.append('birds: sent %d still%s from a clip, made in %.1f s' % (of, '' if of == 1 else 's', got['took']))
+    STILLS.forget(key)
+    q.pop('stills_until', None)
+    return True
+
+
 def run(cfg, now, http, fetch=None):
     fetch = fetch or fetch_capped
     state = dict(cfg.get('state')) if isinstance(cfg.get('state'), dict) else {}
@@ -921,9 +1141,20 @@ def own_photo(cfg, fetch, tok, q, lines, now):
     q.pop('photo_media', None)
 
 
+def still_photo(cfg, q):
+    """The visit's photo as it was sent, for the stills to be compared with, or None."""
+    try:
+        with open(os.path.join(files_dir(cfg), q.get('still_photo') or ''), 'rb') as f:
+            return f.read(PHOTO_MAX)
+    except OSError:
+        return None
+
+
 def move_along(cfg, http, fetch, site, tok, q, lines, state, now):
-    """Visit, then photo, then clip. True when nothing but a photo try can be left."""
+    """Visit, then photo, then clip, then the clip's stills. True when nothing but a photo try can be left."""
     key = q['key']
+    if q.get('stage') == 'files' and q.get('stills_until') and not q.get('clip'):
+        return send_stills(http, site, q, lines, now)
     if q.get('stage') == 'visit':
         st, ans = post_json(http, site + '/birds/visit', q['body'])
         if st in (403, 404):
@@ -954,14 +1185,18 @@ def move_along(cfg, http, fetch, site, tok, q, lines, state, now):
         except OSError:
             pic = None
         if pic and len(pic) <= PHOTO_MAX:
-            st = post_bytes(http, site + '/birds/photo/' + key, 'image/jpeg', pic, 60)
+            ask = bool(q.get('clip')) and not q.get('clip_tries') and clip_due(q) - now <= STILL_LEAD_S and STILLS.works()
+            st, held = post_photo(http, site + '/birds/photo/' + key + ('?frames=1' if ask else ''), pic)
             if st in (403, 404):
                 refused(state, st, lines, now)
                 return False
             if st not in (200, 400, 409, 413):
                 return False
-        drop_files(cfg, q)
-        q.pop('photo', None)
+            if ask and held:   # kept until the clip comes, to compare its stills with
+                q['stills_until'], q['still_photo'] = now + STILL_WAIT_S, q.pop('photo')
+        if q.get('photo'):
+            drop_files(cfg, q)
+            q.pop('photo', None)
     if q.get('clip'):
         if now < clip_due(q):
             return False
@@ -1002,6 +1237,11 @@ def move_along(cfg, http, fetch, site, tok, q, lines, state, now):
             if st in (200, 409):
                 lines.append('birds: a clip came by ' + way)
                 q.pop('clip', None)
+                if now < float(q.get('stills_until') or 0):
+                    if STILLS.start(key, clip, still_photo(cfg, q)):
+                        return False   # sent next run
+                    lines.append('birds: no stills from a clip: its length could not be read, or others are being made')
+                q.pop('stills_until', None)
                 return True
             if st in (400, 413):
                 lines.append('birds: the site refused a clip that came by %s (%s); sent without it' % (way, 'not an MP4' if st == 400 else 'too big'))
@@ -1054,8 +1294,10 @@ def try_words(n):
 
 
 def clip_waits(q, now):
-    """True while a visit has only its clip, or its own photo, left to try and no try is due yet. Pure."""
+    """True while a visit has only its clip, its own photo or its stills left and none is due or ready yet."""
     clip, pic = bool(q.get('clip')), bool(q.get('photo_media'))
+    if q.get('stage') == 'files' and q.get('stills_until') and not clip:
+        return STILLS.making(q['key']) and now < q['stills_until']
     if q.get('stage') != 'files' or q.get('photo') or not (clip or pic):
         return False
     return not (clip and now >= clip_due(q)) and not (pic and now >= float(q.get('photo_next') or 0))
