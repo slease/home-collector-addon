@@ -1,5 +1,5 @@
 name: Home collector
-version: "1.0.105"
+version: "1.0.106"
 slug: home_collector
 description: Sends allowlisted Home Assistant states to theleases.org, and plays, pauses and skips on the Sonos speakers it is told to.
 url: https://theleases.org/
@@ -183,14 +183,16 @@ options:
   # only while cameras are allowed on Site Status.
   detections: []
   # 1.0.81 (Birds 1.1): the bird feeder camera (the Birdfy integration). birds_event is its bird-visit event entity
-  # (event.backyard_garden_bird_visit), birds_photo its last-visit image entity (image.backyard_garden_last_visit_photo), and
+  # (event.example_feeder_bird_visit), birds_photo its last-visit image entity (image.example_feeder_last_visit_photo), and
   # birds_clips false sends the photo and words without the clip. birds_battery is the camera's battery sensor
-  # (sensor.backyard_garden_battery, %), sent when it changes and at most hourly otherwise; blank sends none. Blank birds_event keeps the job off. The site takes visits only
+  # (sensor.example_feeder_battery, %), sent when it changes and at most hourly otherwise; blank sends none. Blank birds_event keeps the job off. The site takes visits only
   # while cameras are allowed on Site Status. Entity ids and Home Assistant addresses stay on this machine.
   birds_event: ""
   birds_photo: ""
   birds_clips: true
   birds_battery: ""
+  # 1.0.106: the camera's charging sensor (a binary_sensor: on is charging). Sent when it changes; blank sends none.
+  birds_charging: ""
   # 1.0.88 (R-0758 1.2): one room's lights and its PC's lights, for the site's page of that room. pc_room_pc_lights and pc_room_lights are
   # light.* entities (at most 12 each, never a group), pc_room_look an input_select.*, pc_room_idle and pc_room_dimmed input_boolean.*,
   # pc_room_idle_minutes an input_number.*, pc_room_last_active a sensor.* whose state is a time, and pc_room_script the one script.* that
@@ -239,6 +241,7 @@ schema:
   birds_photo: str?
   birds_clips: bool?
   birds_battery: str?
+  birds_charging: str?
   lan_prefix: str?
   pc_room_pc_lights:
     - str

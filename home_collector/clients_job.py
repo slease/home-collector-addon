@@ -13,21 +13,35 @@ whose source_type is router (the ASUSWRT integration's clients), and posts the r
     conn  null since 1.0.70: Home Assistant's ASUSWRT trackers carry no connection or band attribute (conn_of)
     home  the tracker's state is home (connected now)
     seen  (1.0.70) for a client not connected, the tracker's last_changed: when the router last had it
-At most MAX_CLIENTS, by MAC. The site side is its own route (src/, R-0164); until it is deployed the site answers 404, which is
+Turned-off trackers (1.0.106, bug b-affca093): Home Assistant adds every new router tracker turned off, so it has no state and the
+states never show a new device. The job also asks Core's websocket for the entity registry (config/entity_registry/list, one read
+command, the way halog_job.py reads the log; read in Home Assistant's source 12/28/26: it asks for no admin and gives unique_id,
+which is an ASUSWRT tracker's MAC, original_name, disabled_by and created_at). Only the ASUSWRT trackers that are turned off are
+kept (off_trackers); the rest of the answer, which covers the whole house, is dropped at once and never logged or sent. Each goes as
+  { mac, name, host: null, ip: null, conn: null, home: false, off: true, added }
+    off    it has no state here, so nobody can say whether it is connected
+    added  when Home Assistant made it (ISO), which it does the first time the router lists the device; left out when it is not known
+and the post says list: true when the registry was read, false when it could not be (no answer, or over LIST_CAP). A site from before
+this answers 400: the old shape goes at once instead, and the new one is offered again after OLD_SITE_S. Nothing is turned on.
+At most MAX_CLIENTS, by MAC, those with a state first. The site side is its own route (src/, R-0164); until it is deployed the site answers 404, which is
 logged once an hour and is not an error. The log carries counts only, never a MAC, a name or an address, and so does this job's
 state (/data/jobs/clients.json). The ASUSWRT attribute names are from Home Assistant's docs and memory, not checked against a
 live Home Assistant; conn is null (1.0.70: checked against Home Assistant's source, which has no such attribute).
 
 Python 3 standard library only.
 """
+import importlib.util
 import json
 import os
 import re
+from datetime import datetime, timezone
 
 CORE = 'http://supervisor/core/api'
 MAX_CLIENTS = 500
 UA = 'lease-home-collector/clients-1'
 SAY_404_S = 3600
+LIST_CAP = 12 * 1024 * 1024   # the registry's whole answer: a large house is 2 to 4 MB
+OLD_SITE_S = 6 * 3600
 MAC_RE = re.compile(r'^[0-9A-F]{2}([:-]?)[0-9A-F]{2}(\1[0-9A-F]{2}){4}$')
 
 
@@ -135,7 +149,45 @@ def clients(states, prefix=None):
     return out[:MAX_CLIENTS], no_mac, max(0, len(out) - MAX_CLIENTS)
 
 
-def run(cfg, now, http):
+def added_of(v, now):
+    """created_at (Unix seconds) as ISO, else None: Home Assistant gives 1970 to what it made before it kept the time. Pure."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not 1577836800 <= v <= now:   # 1/1/2020 to now
+        return None
+    return datetime.fromtimestamp(v, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def off_trackers(entries, have, now):
+    """The registry's ASUSWRT trackers that are turned off, newest first, as the post's clients; have: MACs that go with a state. Pure."""
+    out, seen = [], set(have)
+    for e in entries if isinstance(entries, list) else []:
+        if not isinstance(e, dict) or e.get('platform') != 'asuswrt' or e.get('disabled_by') not in ('integration', 'user'):
+            continue
+        mac = norm_mac(e.get('unique_id')) if str(e.get('entity_id') or '').startswith('device_tracker.') else None
+        if not mac or mac in seen:
+            continue
+        seen.add(mac)
+        c = {'mac': mac, 'name': clean(e.get('name'), 200) or clean(e.get('original_name'), 200), 'host': None, 'ip': None, 'conn': None, 'home': False, 'off': True}
+        added = added_of(e.get('created_at'), now)
+        if added:
+            c['added'] = added
+        out.append(c)
+    out.sort(key=lambda c: (c.get('added') or '', c['mac']), reverse=True)
+    return out
+
+
+def read_registry(tok):
+    """Home Assistant's entity registry over Core's websocket (halog_job.py's one-command read), or None. Never raises."""
+    try:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'halog_job.py')
+        spec = importlib.util.spec_from_file_location('clients_ws', path)
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        return m.read_ha(tok, kind_of='config/entity_registry/list', cap=LIST_CAP)
+    except Exception:
+        return None
+
+
+def run(cfg, now, http, registry=read_registry):
     state = dict(cfg.get('state')) if isinstance(cfg.get('state'), dict) else {}
     lines = []
     if cfg.get('all_router_clients') is False:
@@ -169,11 +221,29 @@ def run(cfg, now, http):
         for line in lines:
             print('[home-collector] ' + line, flush=True)
         return state
-    body = json.dumps({'v': 1, 'clients': cl}, separators=(',', ':')).encode('utf-8')
-    try:
-        st, _ = http('POST', site + '/clients', {'Content-Type': 'application/json', 'User-Agent': UA}, body)
-    except (OSError, ValueError):
-        st = 0
+    old = {'v': 1, 'clients': cl}
+    body, off = old, None
+    if now >= float(state.get('old_site') or 0):
+        entries = registry(tok)
+        off = off_trackers(entries, [c['mac'] for c in cl], now)[:MAX_CLIENTS - len(cl)] if isinstance(entries, list) else None
+        entries = None   # the rest of the house goes no further
+        body = {'v': 1, 'list': off is not None, 'clients': cl + (off or [])}
+        word = 'read' if off is not None else 'could not be read'
+        if word != state.get('list_said'):   # once, and again only when that changes
+            lines.append("clients: Home Assistant's device list " + word + (': %d router trackers turned off' % len(off) if off is not None else ', so new devices may be missing'))
+            state['list_said'] = word
+
+    def send(b):
+        try:
+            return http('POST', site + '/clients', {'Content-Type': 'application/json', 'User-Agent': UA}, json.dumps(b, separators=(',', ':')).encode('utf-8'))[0]
+        except (OSError, ValueError):
+            return 0
+    st = send(body)
+    if st == 400 and body is not old:   # a site from before 1.0.106: what it knows, now
+        state['old_site'], off = now + OLD_SITE_S, None
+        state.pop('list_said', None)
+        lines.append('clients: the site does not take turned-off trackers yet; sending the rest')
+        st = send(old)
     home = sum(1 for c in cl if c['home'])
     extra = (', %d without a MAC skipped' % no_mac if no_mac else '') + (', %d left out over %d' % (cut, MAX_CLIENTS) if cut else '')
     if st == 404:   # the site's clients route is not deployed yet (R-0164): say so once an hour, not every run
@@ -184,7 +254,7 @@ def run(cfg, now, http):
         state.pop('said_404', None)
         if st == 200:
             state['sent_any'] = True
-        lines.append('clients: %d sent (%d home%s), site answered %d' % (len(cl), home, extra, st))
+        lines.append('clients: %d sent (%d home%s), site answered %d' % (len(cl), home, (', %d turned off' % len(off) if off else '') + extra, st))
     state['last'] = {'count': len(cl), 'home': home, 'code': st, 'at': now}
     state['log'] = lines
     for line in lines:

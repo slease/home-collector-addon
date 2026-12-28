@@ -3,12 +3,16 @@
 collector.py's JOBS entry 'birds' calls run() every 30 seconds on the slow thread.
 
 Read only on Home Assistant. Options:
-  birds_event   the Birdfy integration's bird-visit event entity (event.backyard_garden_bird_visit). Blank: the job is off.
-  birds_photo   its last-visit image entity (image.backyard_garden_last_visit_photo). Blank: no photos.
+  birds_event   the Birdfy integration's bird-visit event entity (event.example_feeder_bird_visit). Blank: the job is off.
+  birds_photo   its last-visit image entity (image.example_feeder_last_visit_photo). Blank: no photos.
   birds_clips   false sends the photo and words without the clip (default true).
-  birds_battery the camera's battery sensor (sensor.backyard_garden_battery, %; it updates only when the camera wakes). Its level
-                and reading time go to <site>/birds/battery as { v: 1, level, at } when they change, and at most hourly otherwise.
-                Blank: none. Needs birds_event set, like the rest of the job.
+  birds_battery the camera's battery sensor (sensor.example_feeder_battery, %; it updates only when the camera wakes). Its level
+                goes to <site>/birds/battery as { v: 1, level, at, checked, charging } when the level or the charging changes, and
+                at most hourly otherwise: at is since when it has read that (last_changed), checked when Home Assistant last heard
+                it (last_reported, 1.0.106; left out when Home Assistant does not give it). While the camera's link is down the
+                sensor is unavailable and nothing is sent. Blank: none. Needs birds_event set, like the rest of the job.
+  birds_charging (1.0.106) the camera's charging binary_sensor (binary_sensor.example_feeder_charging): on is charging, off is not,
+                anything else is unknown and left out. A change goes at once. Blank: none.
 Each run reads the event entity's history since the last visit it saw (GET /history/period, so two visits inside one run are both
 caught). Home Assistant answers one day when no end is given, so every read says its end (1.0.101, bug b-6f11ffcc: after a day with
 no visit the job read the same empty day for ever): the end is now, and a longer gap is read a day at a time, at most MAX_STEPS a
@@ -79,6 +83,7 @@ UA = 'lease-home-collector/birds-1'
 EVENT_ENTITY_RE = re.compile(r'^event\.[a-z0-9_]{1,80}$')
 SENSOR_ENTITY_RE = re.compile(r'^sensor\.[a-z0-9_]{1,80}$')
 BATTERY_EVERY_S = 3600
+CHARGING_ENTITY_RE = re.compile(r'^binary_sensor\.[a-z0-9_]{1,80}$')
 IMAGE_ENTITY_RE = re.compile(r'^image\.[a-z0-9_]{1,80}$')
 EVENT_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,80}$')
 VIDEO_RE = re.compile(r'^/api/birdfy_connect/video/[A-Za-z0-9_.-]{1,80}/([A-Za-z0-9_-]{1,80})(?:\.mp4)?$')
@@ -1052,7 +1057,7 @@ def run(cfg, now, http, fetch=None):
     # ---- the battery
     bat = str(cfg.get('birds_battery') or '').strip()
     if SENSOR_ENTITY_RE.match(bat) and now >= float(state.get('off_until') or 0):
-        battery(http, ha, site, bat, state, lines, now)
+        battery(http, ha, site, bat, state, lines, now, str(cfg.get('birds_charging') or '').strip())
 
     # ---- send
     sent = 0
@@ -1082,20 +1087,32 @@ def run(cfg, now, http, fetch=None):
 
 
 def battery_reading(s):
-    """(level, at) from the battery sensor's state, else None. Pure."""
+    """(level, since when, last heard or None) from the battery sensor's state, else None. Pure."""
     if not isinstance(s, dict):
         return None
     try:
         level = float(s.get('state'))
     except (TypeError, ValueError):
         return None
-    at = iso(s.get('last_updated')) or iso(s.get('last_changed'))
+    at = iso(s.get('last_changed')) or iso(s.get('last_updated'))
     if level != level or level < 0 or level > 100 or not at:
         return None
-    return round(level, 1), at
+    return round(level, 1), at, iso(s.get('last_reported'))
 
 
-def battery(http, ha, site, sensor, state, lines, now):
+def charging_of(http, ha, entity):
+    """True, False, or None when it is blank, not a binary_sensor, not answering or says anything but on or off."""
+    if not CHARGING_ENTITY_RE.match(entity):
+        return None
+    try:
+        st, data = http('GET', CORE + '/states/' + entity, ha)
+        s = json.loads((data or b'null').decode('utf-8')) if 200 <= st < 300 else None
+    except (OSError, ValueError):
+        s = None
+    return {'on': True, 'off': False}.get(s.get('state')) if isinstance(s, dict) else None
+
+
+def battery(http, ha, site, sensor, state, lines, now, charger=''):
     try:
         st, data = http('GET', CORE + '/states/' + sensor, ha)
         r = battery_reading(json.loads((data or b'null').decode('utf-8'))) if 200 <= st < 300 else None
@@ -1103,10 +1120,16 @@ def battery(http, ha, site, sensor, state, lines, now):
         r = None
     if not r:
         return
-    sig = '%s|%s' % r
+    charging = charging_of(http, ha, charger)
+    sig = '%s|%s|%s' % (r[0], r[1], charging)
     if sig == state.get('bat_sig') and now - float(state.get('bat_at') or 0) < BATTERY_EVERY_S:
         return
-    st, _ = post_json(http, site + '/birds/battery', {'v': 1, 'level': r[0], 'at': r[1]})
+    body = {'v': 1, 'level': r[0], 'at': r[1]}
+    if r[2]:
+        body['checked'] = r[2]
+    if charging is not None:
+        body['charging'] = charging
+    st, _ = post_json(http, site + '/birds/battery', body)
     if st == 200:
         state['bat_sig'], state['bat_at'] = sig, now
     elif st in (403, 404):

@@ -40,7 +40,7 @@ import threading
 import time
 from datetime import datetime, timezone
 
-VERSION = '1.0.105'
+VERSION = '1.0.106'
 UA = 'lease-home-collector/pcroom-1'
 CORE = 'http://supervisor/core/api'
 KIND = 'pc_room'

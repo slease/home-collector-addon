@@ -198,26 +198,26 @@ def site_base(cfg):
     return s if re.match(r'^https://theleases\.org/collector/[A-Za-z0-9_-]{20,64}$', s) else ''
 
 
-def link_module():
+def link_module(cap=4 * 1024 * 1024):
     """house_link.py's small WebSocket client, as this job's own copy so its message limit can be larger here."""
     import importlib.util
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'house_link.py')
     spec = importlib.util.spec_from_file_location('halog_ws', path)
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
-    m.FRAME_MAX = 4 * 1024 * 1024
+    m.FRAME_MAX = cap
     return m
 
 
-def read_ha(tok, make=None):
-    """Home Assistant's system_log/list through the Supervisor, or None. One command, then the socket closes. Never raises."""
+def read_ha(tok, make=None, kind_of='system_log/list', cap=4 * 1024 * 1024):
+    """Home Assistant's system_log/list (or another list command, kind_of: clients_job.py's, 1.0.106) through the Supervisor, or None. One command, then the socket closes. Never raises."""
     w = None
     try:
         if make:
             w = make()
         else:
             import socket
-            m = link_module()
+            m = link_module(cap)
             s = socket.create_connection((WS_URL_HOST, 80), timeout=20)
             key = m.ws_key()
             s.sendall(('GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\n'
@@ -245,7 +245,7 @@ def read_ha(tok, make=None):
             if kind == 'auth_required':
                 w.send_text(json.dumps({'type': 'auth', 'access_token': tok}))
             elif kind == 'auth_ok':
-                w.send_text(json.dumps({'id': 1, 'type': 'system_log/list'}))
+                w.send_text(json.dumps({'id': 1, 'type': kind_of}))
             elif kind == 'auth_invalid':
                 return None
             elif kind == 'result' and j.get('id') == 1:
